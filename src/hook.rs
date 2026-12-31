@@ -5,7 +5,9 @@ use std::path::Path;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
-use crate::indent::{Eol, detect_eol, line_start_offset, normalize_eol, reindent_block};
+use crate::indent::{
+    Eol, UTF8_BOM, detect_eol, line_start_offset, normalize_eol, reindent_block, strip_utf8_bom,
+};
 use crate::lang::{Language, check_syntax_errors, is_jsonc_path, is_yaml_template};
 use crate::stats;
 
@@ -271,6 +273,11 @@ fn evaluate_write_file(args: &Value) -> (PreToolUseOutput, HookMetrics) {
             overwritten = true;
             metrics.healed_eol += 1;
         }
+        // Preserve leading UTF-8 BOM when overwriting an existing BOM file.
+        if existing.starts_with(UTF8_BOM) && !final_content.starts_with(UTF8_BOM) {
+            final_content = format!("{UTF8_BOM}{final_content}");
+            overwritten = true;
+        }
     }
 
     // Do not falsely reject JSONC comments (`tsconfig.json`, `plugin.json`) or Helm/Jinja YAML templates.
@@ -321,54 +328,70 @@ fn evaluate_edit_file(args: &Value) -> (PreToolUseOutput, HookMetrics) {
     }
     let eol = detect_eol(&disk_source);
 
+    struct EditItem {
+        target_key: &'static str,
+        rep_key: &'static str,
+        target: String,
+        replacement: String,
+    }
+
     let edits_field =
         get_key(args, &["Edits", "edits"]).and_then(|(k, v)| Some((k, v.as_array()?)));
-    let (batch_key, target_key, rep_key, pairs): (
-        Option<&'static str>,
-        &'static str,
-        &'static str,
-        Vec<(String, String)>,
-    ) = if let Some((ek, arr)) = edits_field {
-        let mut v = Vec::with_capacity(arr.len());
-        let mut tk = "Target";
-        let mut rk = "Replacement";
-        for item in arr {
-            let Some((k1, tv)) = get_key(item, &["Target", "target"]) else {
-                return (PreToolUseOutput::allow(), metrics);
-            };
-            let Some((k2, rv)) = get_key(item, &["Replacement", "replacement"]) else {
-                return (PreToolUseOutput::allow(), metrics);
-            };
+    let (batch_key, items): (Option<&'static str>, Vec<EditItem>) =
+        if let Some((ek, arr)) = edits_field {
+            let mut v = Vec::with_capacity(arr.len());
+            for item in arr {
+                let Some((k1, tv)) = get_key(item, &["Target", "target"]) else {
+                    return (PreToolUseOutput::allow(), metrics);
+                };
+                let Some((k2, rv)) = get_key(item, &["Replacement", "replacement"]) else {
+                    return (PreToolUseOutput::allow(), metrics);
+                };
+                let (Some(t), Some(r)) = (tv.as_str(), rv.as_str()) else {
+                    return (PreToolUseOutput::allow(), metrics);
+                };
+                v.push(EditItem {
+                    target_key: k1,
+                    rep_key: k2,
+                    target: t.to_string(),
+                    replacement: r.to_string(),
+                });
+            }
+            (Some(ek), v)
+        } else if let (Some((tk, tv)), Some((rk, rv))) = (
+            get_key(args, &["Target", "target"]),
+            get_key(args, &["Replacement", "replacement"]),
+        ) {
             let (Some(t), Some(r)) = (tv.as_str(), rv.as_str()) else {
                 return (PreToolUseOutput::allow(), metrics);
             };
-            tk = k1;
-            rk = k2;
-            v.push((t.to_string(), r.to_string()));
-        }
-        (Some(ek), tk, rk, v)
-    } else if let (Some((tk, tv)), Some((rk, rv))) = (
-        get_key(args, &["Target", "target"]),
-        get_key(args, &["Replacement", "replacement"]),
-    ) {
-        let (Some(t), Some(r)) = (tv.as_str(), rv.as_str()) else {
+            (
+                None,
+                vec![EditItem {
+                    target_key: tk,
+                    rep_key: rk,
+                    target: t.to_string(),
+                    replacement: r.to_string(),
+                }],
+            )
+        } else {
             return (PreToolUseOutput::allow(), metrics);
         };
-        (None, tk, rk, vec![(t.to_string(), r.to_string())])
-    } else {
-        return (PreToolUseOutput::allow(), metrics);
-    };
 
-    if pairs.is_empty() {
+    if items.is_empty() {
         return (PreToolUseOutput::allow(), metrics);
     }
 
-    let mut healed_pairs: Vec<(String, String)> = Vec::with_capacity(pairs.len());
+    // Reuse parsed line spans and tokens across all edits in a multi-edit call.
+    let mut cache = DiskEditCache::new(&disk_source);
+    let mut healed_pairs: Vec<(String, String)> = Vec::with_capacity(items.len());
     let mut any_healed = false;
     let mut all_matched = true;
 
-    for (target, replacement) in &pairs {
-        if let Some((ht, hr, kind)) = heal_edit_pair(&disk_source, target, replacement, eol, lang) {
+    for item in &items {
+        if let Some((ht, hr, kind)) =
+            heal_edit_pair(&mut cache, &item.target, &item.replacement, eol, lang)
+        {
             match kind {
                 HealKind::None => {}
                 HealKind::Eol => {
@@ -387,15 +410,21 @@ fn evaluate_edit_file(args: &Value) -> (PreToolUseOutput, HookMetrics) {
             healed_pairs.push((ht, hr));
         } else {
             all_matched = false;
-            healed_pairs.push((target.clone(), replacement.clone()));
+            healed_pairs.push((item.target.clone(), item.replacement.clone()));
         }
     }
 
+    // If any edit in a multi-edit batch failed to match or overlapped, do not emit partial overwrites.
+    if !all_matched {
+        return (PreToolUseOutput::allow(), HookMetrics::default());
+    }
+    let Some(simulated) = simulate_edit_file(&disk_source, &healed_pairs) else {
+        return (PreToolUseOutput::allow(), HookMetrics::default());
+    };
+
     // Lazy baseline parse: only parse `disk_source` when `simulated` actually has syntax errors.
     // Cuts syntax-verification CPU cost by ~50% on valid edits.
-    if all_matched
-        && let Some(simulated) = simulate_edit_file(&disk_source, &healed_pairs)
-        && let Ok(after_errors) = check_syntax_errors(&simulated, lang, path_str)
+    if let Ok(after_errors) = check_syntax_errors(&simulated, lang, path_str)
         && !after_errors.is_empty()
     {
         let before_err_count = check_syntax_errors(&disk_source, lang, path_str)
@@ -413,25 +442,91 @@ fn evaluate_edit_file(args: &Value) -> (PreToolUseOutput, HookMetrics) {
     if any_healed {
         let mut overwrite = Map::new();
         if let Some(ek) = batch_key {
-            let edits_val: Vec<Value> = healed_pairs
-                .into_iter()
-                .map(|(t, r)| {
+            let edits_val: Vec<Value> = items
+                .iter()
+                .zip(healed_pairs)
+                .map(|(item, (t, r))| {
                     let mut m = Map::new();
-                    m.insert(target_key.to_string(), Value::String(t));
-                    m.insert(rep_key.to_string(), Value::String(r));
+                    m.insert(item.target_key.to_string(), Value::String(t));
+                    m.insert(item.rep_key.to_string(), Value::String(r));
                     Value::Object(m)
                 })
                 .collect();
             overwrite.insert(ek.to_string(), Value::Array(edits_val));
         } else {
             let (t, r) = healed_pairs.into_iter().next().unwrap();
-            overwrite.insert(target_key.to_string(), Value::String(t));
-            overwrite.insert(rep_key.to_string(), Value::String(r));
+            overwrite.insert(items[0].target_key.to_string(), Value::String(t));
+            overwrite.insert(items[0].rep_key.to_string(), Value::String(r));
         }
         return (PreToolUseOutput::allow_with_overwrite(overwrite), metrics);
     }
 
     (PreToolUseOutput::allow(), metrics)
+}
+
+/// Lazily caches disk line spans and token spans across all edits in a single `edit_file` call.
+struct DiskEditCache<'a> {
+    disk_source: &'a str,
+    line_spans: Option<Vec<(usize, usize, usize)>>,
+    tokens: Option<Vec<TokenSpan>>,
+}
+
+impl<'a> DiskEditCache<'a> {
+    fn new(disk_source: &'a str) -> Self {
+        Self {
+            disk_source,
+            line_spans: None,
+            tokens: None,
+        }
+    }
+
+    fn line_spans(&mut self) -> &[(usize, usize, usize)] {
+        let src = self.disk_source;
+        self.line_spans.get_or_insert_with(|| build_line_spans(src))
+    }
+
+    fn tokens(&mut self, lang: Language) -> &[TokenSpan] {
+        let src = self.disk_source;
+        self.tokens.get_or_insert_with(|| {
+            let (has_bom, clean) = strip_utf8_bom(src);
+            let mut toks = tokenize_with_spans(clean, lang);
+            if has_bom {
+                let shift = UTF8_BOM.len();
+                for t in &mut toks {
+                    t.start += shift;
+                    t.end += shift;
+                }
+            }
+            toks
+        })
+    }
+}
+
+fn build_line_spans(disk_source: &str) -> Vec<(usize, usize, usize)> {
+    let mut line_spans = Vec::new();
+    let bytes = disk_source.as_bytes();
+    let mut start = if disk_source.starts_with(UTF8_BOM) {
+        UTF8_BOM.len()
+    } else {
+        0
+    };
+    let mut i = start;
+    while i < bytes.len() {
+        if bytes[i] == b'\n' {
+            let end_no_eol = if i > start && bytes[i - 1] == b'\r' {
+                i - 1
+            } else {
+                i
+            };
+            line_spans.push((start, end_no_eol, i + 1));
+            start = i + 1;
+        }
+        i += 1;
+    }
+    if start < bytes.len() {
+        line_spans.push((start, bytes.len(), bytes.len()));
+    }
+    line_spans
 }
 
 /// Attempt to match `(target, replacement)` against `disk_source`:
@@ -440,7 +535,7 @@ fn evaluate_edit_file(args: &Value) -> (PreToolUseOutput, HookMetrics) {
 /// 3. Unambiguous trimmed line-window match (indentation drift healing).
 /// 4. Unambiguous token-stream match (formatter line-wrap / whitespace drift healing).
 fn heal_edit_pair(
-    disk_source: &str,
+    cache: &mut DiskEditCache<'_>,
     target: &str,
     replacement: &str,
     eol: Eol,
@@ -449,6 +544,7 @@ fn heal_edit_pair(
     if target.is_empty() {
         return None;
     }
+    let disk_source = cache.disk_source;
 
     // 1. Exact match
     if disk_source.contains(target) {
@@ -469,7 +565,7 @@ fn heal_edit_pair(
     }
 
     // 3. Unambiguous trimmed-line window match (indentation drift healing)
-    if let Some(matched_slice) = find_unique_indentation_drifted_slice(disk_source, target) {
+    if let Some(matched_slice) = find_unique_indentation_drifted_slice(cache, target) {
         let indent = first_non_empty_line_indent(matched_slice);
         let healed_rep =
             format_replacement_for_slice(matched_slice, replacement, Some(indent), eol);
@@ -480,7 +576,7 @@ fn heal_edit_pair(
     if !lang.supports_token_stream_healing() {
         return None;
     }
-    let token_match = find_unique_token_stream_slice(disk_source, target, lang)?;
+    let token_match = find_unique_token_stream_slice(cache, target, lang)?;
     let healed_rep = format_replacement_for_slice(
         token_match.slice,
         replacement,
@@ -784,15 +880,17 @@ fn scan_rust_char_literal(src: &str, start: usize) -> Option<usize> {
 /// Find a unique contiguous token sequence in `disk_source` matching `target`'s token sequence.
 /// Refuses targets with fewer than 3 tokens and refuses ambiguous matches (> 1 occurrence).
 fn find_unique_token_stream_slice<'a>(
-    disk_source: &'a str,
+    cache: &mut DiskEditCache<'a>,
     target: &str,
     lang: Language,
 ) -> Option<TokenMatch<'a>> {
-    let t_tokens = tokenize_with_spans(target, lang);
+    let (_, clean_target) = strip_utf8_bom(target);
+    let t_tokens = tokenize_with_spans(clean_target, lang);
     if t_tokens.len() < 3 {
         return None;
     }
-    let d_tokens = tokenize_with_spans(disk_source, lang);
+    let disk_source = cache.disk_source;
+    let d_tokens = cache.tokens(lang);
     let win = t_tokens.len();
     if win > d_tokens.len() {
         return None;
@@ -804,14 +902,13 @@ fn find_unique_token_stream_slice<'a>(
         for offset in 0..win {
             let dt = d_tokens[start_idx + offset];
             let tt = t_tokens[offset];
-            if disk_source[dt.start..dt.end] != target[tt.start..tt.end] {
+            if disk_source[dt.start..dt.end] != clean_target[tt.start..tt.end] {
                 all_eq = false;
                 break;
             }
         }
         if all_eq {
             if matched_span.is_some() {
-                // Ambiguous (>1 occurrence) — refuse to guess.
                 return None;
             }
             matched_span = Some((d_tokens[start_idx].start, d_tokens[start_idx + win - 1].end));
@@ -854,10 +951,11 @@ fn find_unique_token_stream_slice<'a>(
 
 /// Find a unique contiguous line slice in `disk_source` whose trimmed lines match `target`.
 fn find_unique_indentation_drifted_slice<'a>(
-    disk_source: &'a str,
+    cache: &mut DiskEditCache<'a>,
     target: &str,
 ) -> Option<&'a str> {
-    let target_lf = target.replace("\r\n", "\n").replace('\r', "\n");
+    let (_, clean_target) = strip_utf8_bom(target);
+    let target_lf = clean_target.replace("\r\n", "\n").replace('\r', "\n");
     let target_has_trailing_nl = target_lf.ends_with('\n');
     let target_lines: Vec<&str> = target_lf
         .strip_suffix('\n')
@@ -869,26 +967,8 @@ fn find_unique_indentation_drifted_slice<'a>(
         return None;
     }
 
-    let mut line_spans: Vec<(usize, usize, usize)> = Vec::new();
-    let bytes = disk_source.as_bytes();
-    let mut start = 0usize;
-    let mut i = 0usize;
-    while i < bytes.len() {
-        if bytes[i] == b'\n' {
-            let end_no_eol = if i > start && bytes[i - 1] == b'\r' {
-                i - 1
-            } else {
-                i
-            };
-            line_spans.push((start, end_no_eol, i + 1));
-            start = i + 1;
-        }
-        i += 1;
-    }
-    if start < bytes.len() {
-        line_spans.push((start, bytes.len(), bytes.len()));
-    }
-
+    let disk_source = cache.disk_source;
+    let line_spans = cache.line_spans();
     let win = target_lines.len();
     if win > line_spans.len() {
         return None;

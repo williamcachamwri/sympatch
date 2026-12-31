@@ -42,12 +42,30 @@ pub fn normalize_eol(text: &str, target: Eol) -> String {
     }
 }
 
-/// Byte offset of the start of the line containing `byte_offset`.
+/// UTF-8 Byte Order Mark (`\u{FEFF}`).
+pub const UTF8_BOM: &str = "\u{FEFF}";
+
+/// Strip a leading UTF-8 BOM if present, returning `(had_bom, rest)`.
+pub fn strip_utf8_bom(source: &str) -> (bool, &str) {
+    match source.strip_prefix(UTF8_BOM) {
+        Some(rest) => (true, rest),
+        None => (false, source),
+    }
+}
+
+/// Byte offset of the start of the line containing `byte_offset`, skipping past a
+/// leading UTF-8 BOM on line 0 so BOM bytes are preserved intact.
 pub fn line_start_offset(source: &str, byte_offset: usize) -> usize {
     let clamped = byte_offset.min(source.len());
     match source[..clamped].rfind('\n') {
         Some(pos) => pos + 1,
-        None => 0,
+        None => {
+            if source.starts_with(UTF8_BOM) && clamped >= UTF8_BOM.len() {
+                UTF8_BOM.len()
+            } else {
+                0
+            }
+        }
     }
 }
 

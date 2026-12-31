@@ -4,6 +4,8 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
+use std::thread;
+use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
@@ -231,18 +233,29 @@ pub fn update_stats_at(
         });
     }
 
-    let rename_res = fs::rename(&tmp_path, path);
-    if let Err(source) = rename_res {
-        let _ = fs::remove_file(&tmp_path);
-        let _ = lock_file.unlock();
-        return Err(SympatchError::Io {
-            path: path.display().to_string(),
-            source,
-        });
+    let mut last_err = None;
+    for attempt in 0..8 {
+        match fs::rename(&tmp_path, path) {
+            Ok(()) => {
+                let _ = lock_file.unlock();
+                return Ok(current);
+            }
+            Err(e) if attempt < 7 => {
+                last_err = Some(e);
+                thread::sleep(Duration::from_millis(5 * (attempt as u64 + 1)));
+            }
+            Err(e) => {
+                last_err = Some(e);
+            }
+        }
     }
 
+    let _ = fs::remove_file(&tmp_path);
     let _ = lock_file.unlock();
-    Ok(current)
+    Err(SympatchError::Io {
+        path: path.display().to_string(),
+        source: last_err.unwrap_or_else(|| std::io::Error::other("stats rename failed")),
+    })
 }
 
 #[cfg(test)]

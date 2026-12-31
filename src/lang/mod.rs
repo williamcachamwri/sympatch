@@ -2,6 +2,7 @@ mod code;
 mod extra;
 mod markup;
 
+use std::cell::RefCell;
 use std::collections::HashMap;
 use std::path::Path;
 
@@ -10,8 +11,13 @@ use tree_sitter::{Language as TsLanguage, Node, Parser, Tree};
 
 use crate::error::{Result, SymbolCandidate, SympatchError, SyntaxErrorInfo};
 use crate::hash;
+use crate::indent::{UTF8_BOM, strip_utf8_bom};
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+thread_local! {
+    static PARSER_CACHE: RefCell<HashMap<Language, Parser>> = RefCell::new(HashMap::new());
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Language {
     Rust,
@@ -288,32 +294,42 @@ pub fn parse_source(source: &str, lang: Language, path_label: &str) -> Result<Tr
         .ok_or_else(|| SympatchError::ParseFailed {
             path: path_label.to_string(),
         })?;
-    let mut parser = Parser::new();
-    parser
-        .set_language(&ts_lang)
-        .map_err(|_| SympatchError::ParseFailed {
-            path: path_label.to_string(),
-        })?;
-    parser
-        .parse(source, None)
-        .ok_or_else(|| SympatchError::ParseFailed {
-            path: path_label.to_string(),
-        })
+    PARSER_CACHE.with(|cache| {
+        let mut map = cache.borrow_mut();
+        let parser = match map.entry(lang) {
+            std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
+            std::collections::hash_map::Entry::Vacant(e) => {
+                let mut p = Parser::new();
+                p.set_language(&ts_lang)
+                    .map_err(|_| SympatchError::ParseFailed {
+                        path: path_label.to_string(),
+                    })?;
+                e.insert(p)
+            }
+        };
+        parser
+            .parse(source, None)
+            .ok_or_else(|| SympatchError::ParseFailed {
+                path: path_label.to_string(),
+            })
+    })
 }
 
 /// Validate syntax for any supported language (Tree-sitter AST languages, TOML, YAML, Markdown).
+/// Strips any leading UTF-8 BOM before parsing so BOM files on Windows never trigger false errors.
 pub fn check_syntax_errors(
     source: &str,
     lang: Language,
     path_label: &str,
 ) -> Result<Vec<SyntaxErrorInfo>> {
+    let (_, clean) = strip_utf8_bom(source);
     match lang {
-        Language::Toml => Ok(markup::find_toml_syntax_errors(source)),
-        Language::Yaml => Ok(markup::find_yaml_syntax_errors(source)),
+        Language::Toml => Ok(markup::find_toml_syntax_errors(clean)),
+        Language::Yaml => Ok(markup::find_yaml_syntax_errors(clean)),
         Language::Markdown => Ok(Vec::new()),
         _ => {
-            let tree = parse_source(source, lang, path_label)?;
-            Ok(find_syntax_errors(&tree, source))
+            let tree = parse_source(clean, lang, path_label)?;
+            Ok(find_syntax_errors(&tree, clean))
         }
     }
 }
@@ -371,62 +387,78 @@ pub fn find_syntax_errors(tree: &Tree, source: &str) -> Vec<SyntaxErrorInfo> {
 }
 
 /// Index all top-level and nested symbols in `source`.
+/// Transparently handles UTF-8 BOM while returning byte spans aligned to the original `source`.
 pub fn index_source(source: &str, lang: Language, path_label: &str) -> Result<Outline> {
+    let (has_bom, clean) = strip_utf8_bom(source);
+    let bom_shift = if has_bom { UTF8_BOM.len() } else { 0 };
     let mut symbols = Vec::new();
     let syntax_errors = match lang {
         Language::Toml => {
-            markup::collect_toml_sections(source, &mut symbols);
-            markup::find_toml_syntax_errors(source)
+            markup::collect_toml_sections(clean, &mut symbols);
+            markup::find_toml_syntax_errors(clean)
         }
         Language::Yaml => {
-            markup::collect_yaml_sections(source, &mut symbols);
-            markup::find_yaml_syntax_errors(source)
+            markup::collect_yaml_sections(clean, &mut symbols);
+            markup::find_yaml_syntax_errors(clean)
         }
         Language::Markdown => {
-            markup::collect_markdown_sections(source, &mut symbols);
+            markup::collect_markdown_sections(clean, &mut symbols);
             Vec::new()
         }
         _ => {
-            let tree = parse_source(source, lang, path_label)?;
-            let errs = find_syntax_errors(&tree, source);
+            let tree = parse_source(clean, lang, path_label)?;
+            let errs = find_syntax_errors(&tree, clean);
             let mut scope: Vec<String> = Vec::new();
             match lang {
                 Language::Rust => {
-                    code::collect_rust(tree.root_node(), source, &mut scope, &mut symbols)
+                    code::collect_rust(tree.root_node(), clean, &mut scope, &mut symbols)
                 }
                 Language::TypeScript | Language::Tsx | Language::JavaScript | Language::Jsx => {
-                    code::collect_ts_js(tree.root_node(), source, lang, &mut scope, &mut symbols)
+                    code::collect_ts_js(tree.root_node(), clean, lang, &mut scope, &mut symbols)
                 }
                 Language::Python => {
-                    code::collect_python(tree.root_node(), source, &mut scope, &mut symbols)
+                    code::collect_python(tree.root_node(), clean, &mut scope, &mut symbols)
                 }
-                Language::Go => code::collect_go(tree.root_node(), source, &scope, &mut symbols),
+                Language::Go => code::collect_go(tree.root_node(), clean, &scope, &mut symbols),
                 Language::C | Language::Cpp => {
-                    code::collect_c_cpp(tree.root_node(), source, lang, &mut scope, &mut symbols)
+                    code::collect_c_cpp(tree.root_node(), clean, lang, &mut scope, &mut symbols)
                 }
                 Language::Java => {
-                    extra::collect_java(tree.root_node(), source, &mut scope, &mut symbols)
+                    extra::collect_java(tree.root_node(), clean, &mut scope, &mut symbols)
                 }
                 Language::CSharp => {
-                    extra::collect_csharp(tree.root_node(), source, &mut scope, &mut symbols)
+                    extra::collect_csharp(tree.root_node(), clean, &mut scope, &mut symbols)
                 }
-                Language::Bash => extra::collect_bash(tree.root_node(), source, &mut symbols),
+                Language::Bash => extra::collect_bash(tree.root_node(), clean, &mut symbols),
                 Language::Ruby => {
-                    extra::collect_ruby(tree.root_node(), source, &mut scope, &mut symbols)
+                    extra::collect_ruby(tree.root_node(), clean, &mut scope, &mut symbols)
                 }
                 Language::Php => {
-                    extra::collect_php(tree.root_node(), source, &mut scope, &mut symbols)
+                    extra::collect_php(tree.root_node(), clean, &mut scope, &mut symbols)
                 }
-                Language::Html => markup::collect_html(tree.root_node(), source, &mut symbols),
+                Language::Html => markup::collect_html(tree.root_node(), clean, &mut symbols),
                 Language::Css => {
-                    markup::collect_css(tree.root_node(), source, &mut scope, &mut symbols)
+                    markup::collect_css(tree.root_node(), clean, &mut scope, &mut symbols)
                 }
-                Language::Json => markup::collect_json(tree.root_node(), source, &mut symbols),
+                Language::Json => markup::collect_json(tree.root_node(), clean, &mut symbols),
                 Language::Toml | Language::Yaml | Language::Markdown => unreachable!(),
             }
             errs
         }
     };
+
+    if bom_shift > 0 {
+        for sym in &mut symbols {
+            sym.span.start += bom_shift;
+            sym.span.end += bom_shift;
+            sym.full_span.start += bom_shift;
+            sym.full_span.end += bom_shift;
+            if let Some(ref mut bs) = sym.body_span {
+                bs.start += bom_shift;
+                bs.end += bom_shift;
+            }
+        }
+    }
 
     let mut counts: HashMap<String, usize> = HashMap::new();
     for sym in &mut symbols {

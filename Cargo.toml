@@ -1,6 +1,6 @@
 [package]
 name = "sympatch"
-version = "0.1.0"
+version = "0.4.0"
 edition = "2024"
 description = "AST-symbol patch engine and conflict-free concurrent editor for coding agents (CLI + MCP)"
 license = "MIT"
@@ -42,3 +42,4 @@ opt-level = 3
 lto = "thin"
 codegen-units = 1
 strip = "symbols"
+panic = "abort"
