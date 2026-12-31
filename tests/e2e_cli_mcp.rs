@@ -254,7 +254,7 @@ fn mcp_stdio_subprocess_full_protocol_and_conflict_flow() {
     assert_eq!(resps.len(), 10);
     assert_eq!(resps[0]["result"]["serverInfo"]["name"], "sympatch");
     assert_eq!(resps[1]["result"], json!({}));
-    assert_eq!(resps[2]["result"]["tools"].as_array().unwrap().len(), 7);
+    assert_eq!(resps[2]["result"]["tools"].as_array().unwrap().len(), 8);
 
     // Read returned both symbols
     let read_payload: Value =
@@ -702,4 +702,182 @@ fn cli_and_mcp_ensure_import_undo_and_refs_end_to_end() {
     let refs_val: Value =
         serde_json::from_str(resps[2]["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
     assert_eq!(refs_val["total_hits"], 2);
+}
+
+#[test]
+fn cli_and_mcp_v05_hook_undo_create_replace_lines_rename_project_and_filters() {
+    let dir = TempDir::new().unwrap();
+    let hist_dir = dir.path().join("hist");
+    let src_dir = dir.path().join("src");
+    fs::create_dir_all(&src_dir).unwrap();
+    fs::write(dir.path().join(".gitignore"), "ignored_dir/\n").unwrap();
+    let ign = dir.path().join("ignored_dir");
+    fs::create_dir_all(&ign).unwrap();
+    fs::write(ign.join("skip.rs"), "pub fn old_api() {}\n").unwrap();
+
+    let f_lib = src_dir.join("lib.rs");
+    let orig_lib = "// top comment\npub struct Svc;\nimpl Svc {\n    pub fn old_api(&self) -> i32 {\n        let a = 1;\n        let b = 2;\n        a + b\n    }\n}\n";
+    fs::write(&f_lib, orig_lib).unwrap();
+
+    let f_new = src_dir.join("extra").join("caller.rs");
+
+    // 1. CLI hook pre-tool-use on native edit_file records undo entry in hist_dir!
+    let hook_payload = json!({
+        "toolCall": {
+            "name": "edit_file",
+            "args": {
+                "Path": f_lib.to_str().unwrap(),
+                "Target": "// top comment",
+                "Replacement": "// updated comment"
+            }
+        }
+    });
+    let mut child = Command::new(env!("CARGO_BIN_EXE_sympatch"))
+        .env("SYMPATCH_DISABLE_STATS", "1")
+        .env_remove("SYMPATCH_DISABLE_HISTORY")
+        .env("SYMPATCH_HISTORY_DIR", hist_dir.to_str().unwrap())
+        .args(["hook", "pre-tool-use"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .as_mut()
+        .unwrap()
+        .write_all(hook_payload.to_string().as_bytes())
+        .unwrap();
+    let out = child.wait_with_output().unwrap();
+    assert!(out.status.success());
+    let hook_resp: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(hook_resp["decision"], "allow");
+    // Simulate host applying native edit_file, then undo via CLI!
+    fs::write(
+        &f_lib,
+        orig_lib.replace("// top comment", "// updated comment"),
+    )
+    .unwrap();
+    let undo_out = Command::new(env!("CARGO_BIN_EXE_sympatch"))
+        .env("SYMPATCH_DISABLE_STATS", "1")
+        .env_remove("SYMPATCH_DISABLE_HISTORY")
+        .env("SYMPATCH_HISTORY_DIR", hist_dir.to_str().unwrap())
+        .args(["undo", "--json"])
+        .output()
+        .unwrap();
+    assert!(
+        undo_out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&undo_out.stderr)
+    );
+    assert_eq!(fs::read_to_string(&f_lib).unwrap(), orig_lib);
+
+    // 2. CLI outline --max-depth 0 + read --start-line 1 --end-line 2 + patch create-file + patch replace-lines
+    let out = cmd_no_stats()
+        .args([
+            "outline",
+            f_lib.to_str().unwrap(),
+            "--max-depth",
+            "0",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    let ol: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(ol["total_symbols"], 3);
+    assert_eq!(ol["symbols"].as_array().unwrap().len(), 2);
+
+    let out = cmd_no_stats()
+        .args([
+            "read",
+            f_lib.to_str().unwrap(),
+            "--start-line",
+            "1",
+            "--end-line",
+            "2",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    let rd: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(rd["source"], "// top comment\npub struct Svc;");
+
+    // 3. MCP session: batch create_file + replace_lines -> sympatch_rename_project -> sympatch_undo (reverts rename) -> sympatch_undo (deletes created file & reverts replace_lines)!
+    let msgs = [
+        json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"sympatch_batch","arguments":{"files":[
+            {"path":f_new.to_str().unwrap(),"ops":[{"op":"create_file","content":"pub fn invoke(s: &crate::Svc) -> i32 {\n    s.old_api()\n}\n"}]},
+            {"path":f_lib.to_str().unwrap(),"ops":[{"op":"replace_lines","start_line":1,"end_line":1,"content":"// batch banner"}]}
+        ]}}}).to_string(),
+        json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"sympatch_rename_project","arguments":{"path":dir.path().to_str().unwrap(),"identifier":"old_api","new_name":"new_api"}}}).to_string(),
+        json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"sympatch_outline","arguments":{"path":f_lib.to_str().unwrap(),"kind":"method","query":"new_api"}}}).to_string(),
+        json!({"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"sympatch_read","arguments":{"path":f_lib.to_str().unwrap(),"symbols":["Svc::new_api"],"start_line":5,"end_line":6}}}).to_string(),
+        json!({"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"sympatch_undo","arguments":{}}}).to_string(),
+        json!({"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"sympatch_undo","arguments":{}}}).to_string(),
+    ]
+    .join("\n")
+        + "\n";
+
+    let mut child = Command::new(env!("CARGO_BIN_EXE_sympatch"))
+        .env("SYMPATCH_DISABLE_STATS", "1")
+        .env_remove("SYMPATCH_DISABLE_HISTORY")
+        .env("SYMPATCH_HISTORY_DIR", hist_dir.to_str().unwrap())
+        .arg("mcp")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .as_mut()
+        .unwrap()
+        .write_all(msgs.as_bytes())
+        .unwrap();
+    drop(child.stdin.take());
+    let out = child.wait_with_output().unwrap();
+    assert!(out.status.success());
+    let resps: Vec<Value> = String::from_utf8(out.stdout)
+        .unwrap()
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert_eq!(resps.len(), 6);
+    for (i, r) in resps.iter().enumerate() {
+        assert_eq!(
+            r["result"]["isError"],
+            false,
+            "step {} failed: {}",
+            i + 1,
+            r
+        );
+    }
+
+    let batch_val: Value =
+        serde_json::from_str(resps[0]["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(batch_val["files_modified"], 2);
+    assert!(batch_val["undo_id"].as_str().is_some());
+
+    let ren_val: Value =
+        serde_json::from_str(resps[1]["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(ren_val["files_modified"], 2);
+    assert_eq!(ren_val["total_occurrences_renamed"], 2);
+
+    let ol_val: Value =
+        serde_json::from_str(resps[2]["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(ol_val["symbols"].as_array().unwrap().len(), 1);
+    assert_eq!(ol_val["symbols"][0]["qualified_name"], "Svc::new_api");
+
+    let slice_val: Value =
+        serde_json::from_str(resps[3]["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(slice_val["symbols"][0]["truncated"], true);
+
+    // After both undos: rename reverted AND created file deleted AND lib.rs back to orig_lib!
+    assert!(!f_new.exists());
+    assert_eq!(fs::read_to_string(&f_lib).unwrap(), orig_lib);
+    // Gitignored file was never touched!
+    assert!(
+        fs::read_to_string(ign.join("skip.rs"))
+            .unwrap()
+            .contains("old_api")
+    );
 }

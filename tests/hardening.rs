@@ -564,12 +564,14 @@ fn undo_ring_pruning_dry_run_and_multi_file_atomic_restore() {
                     before_hash: hash::file_hash(o1),
                     after_hash: hash::file_hash(n1),
                     before_content: o1.into(),
+                    existed_before: true,
                 },
                 UndoFileSnapshot {
                     path: f2.clone(),
                     before_hash: hash::file_hash(o2),
                     after_hash: hash::file_hash(n2),
                     before_content: o2.into(),
+                    existed_before: true,
                 },
             ],
         )
