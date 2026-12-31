@@ -7,7 +7,7 @@ use std::collections::HashMap;
 use std::path::Path;
 
 use serde::{Deserialize, Serialize};
-use tree_sitter::{Language as TsLanguage, Node, Parser, Tree};
+use tree_sitter::{InputEdit, Language as TsLanguage, Node, Parser, Point, Tree};
 
 use crate::error::{Result, SymbolCandidate, SympatchError, SyntaxErrorInfo};
 use crate::hash;
@@ -315,6 +315,78 @@ pub fn parse_source(source: &str, lang: Language, path_label: &str) -> Result<Tr
     })
 }
 
+/// Compute Tree-sitter 0-indexed `(row, column)` byte `Point` for `byte_offset` in `source`.
+pub fn byte_offset_to_point(source: &str, byte_offset: usize) -> Point {
+    let clamped = byte_offset.min(source.len());
+    let prefix = &source.as_bytes()[..clamped];
+    let mut row = 0usize;
+    let mut last_nl = 0usize;
+    for (i, &b) in prefix.iter().enumerate() {
+        if b == b'\n' {
+            row += 1;
+            last_nl = i + 1;
+        }
+    }
+    Point {
+        row,
+        column: clamped - last_nl,
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct IncrementalByteEdit {
+    pub start_byte: usize,
+    pub old_end_byte: usize,
+    pub new_end_byte: usize,
+}
+
+/// Perform an incremental Tree-sitter re-parse given a previous `(old_source, old_tree)` and
+/// single byte-range edit `[start_byte..old_end_byte]` -> `[start_byte..new_end_byte]`.
+pub fn parse_source_incremental(
+    old_source: &str,
+    old_tree: &Tree,
+    new_source: &str,
+    byte_edit: IncrementalByteEdit,
+    lang: Language,
+    path_label: &str,
+) -> Result<Tree> {
+    let ts_lang = lang
+        .ts_language()
+        .ok_or_else(|| SympatchError::UnsupportedLanguage {
+            path: path_label.to_string(),
+        })?;
+    let mut edited = old_tree.clone();
+    let edit = InputEdit {
+        start_byte: byte_edit.start_byte,
+        old_end_byte: byte_edit.old_end_byte,
+        new_end_byte: byte_edit.new_end_byte,
+        start_position: byte_offset_to_point(old_source, byte_edit.start_byte),
+        old_end_position: byte_offset_to_point(old_source, byte_edit.old_end_byte),
+        new_end_position: byte_offset_to_point(new_source, byte_edit.new_end_byte),
+    };
+    edited.edit(&edit);
+
+    PARSER_CACHE.with(|cache| {
+        let mut map = cache.borrow_mut();
+        let parser = match map.entry(lang) {
+            std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
+            std::collections::hash_map::Entry::Vacant(e) => {
+                let mut p = Parser::new();
+                p.set_language(&ts_lang)
+                    .map_err(|_| SympatchError::ParseFailed {
+                        path: path_label.to_string(),
+                    })?;
+                e.insert(p)
+            }
+        };
+        parser
+            .parse(new_source, Some(&edited))
+            .ok_or_else(|| SympatchError::ParseFailed {
+                path: path_label.to_string(),
+            })
+    })
+}
+
 /// Validate syntax for any supported language (Tree-sitter AST languages, TOML, YAML, Markdown).
 /// Strips any leading UTF-8 BOM before parsing so BOM files on Windows never trigger false errors.
 pub fn check_syntax_errors(
@@ -460,8 +532,25 @@ pub fn index_source(source: &str, lang: Language, path_label: &str) -> Result<Ou
         }
     }
 
+    // Build newline offset table ONCE in O(N) so resolving start_line/end_line for all symbols
+    // is O(S log L) instead of O(S * N) quadratic scanning on multi-megabyte files.
+    let nl_offsets: Vec<usize> = source
+        .as_bytes()
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, &b)| (b == b'\n').then_some(idx))
+        .collect();
+    let line_at = |byte: usize| -> usize {
+        let clamped = byte.min(source.len());
+        nl_offsets.partition_point(|&pos| pos < clamped) + 1
+    };
+
     let mut counts: HashMap<String, usize> = HashMap::new();
     for sym in &mut symbols {
+        if sym.start_line == 0 {
+            sym.start_line = line_at(sym.full_span.start);
+            sym.end_line = line_at(sym.full_span.end.saturating_sub(1).max(sym.full_span.start));
+        }
         let entry = counts.entry(sym.qualified_name.clone()).or_insert(0);
         sym.occurrence = *entry;
         *entry += 1;
@@ -469,8 +558,10 @@ pub fn index_source(source: &str, lang: Language, path_label: &str) -> Result<Ou
 
     let total_lines = if source.is_empty() {
         0
+    } else if source.ends_with('\n') {
+        nl_offsets.len()
     } else {
-        source.lines().count()
+        nl_offsets.len() + 1
     };
 
     Ok(Outline {
@@ -597,11 +688,6 @@ pub(super) fn build_signature(source: &str, node: Node<'_>, body: Option<ByteSpa
     }
 }
 
-pub(super) fn line_number_at(source: &str, byte_offset: usize) -> usize {
-    let clamped = byte_offset.min(source.len());
-    source[..clamped].bytes().filter(|&b| b == b'\n').count() + 1
-}
-
 pub(super) fn line_col_at(source: &str, byte_offset: usize) -> (usize, usize) {
     let clamped = byte_offset.min(source.len());
     let prefix = &source[..clamped];
@@ -652,8 +738,6 @@ pub(super) fn build_symbol_with_body_span(
         start: full_start_byte.min(span.start),
         end: span.end,
     };
-    let start_line = line_number_at(source, full_span.start);
-    let end_line = line_number_at(source, full_span.end.saturating_sub(1).max(full_span.start));
     let signature = build_signature(source, core_node, body_span);
     let symbol_hash = hash::symbol_hash(&source[full_span.start..full_span.end]);
 
@@ -664,8 +748,8 @@ pub(super) fn build_symbol_with_body_span(
         span,
         full_span,
         body_span,
-        start_line,
-        end_line,
+        start_line: 0,
+        end_line: 0,
         signature,
         symbol_hash,
         occurrence: 0,
