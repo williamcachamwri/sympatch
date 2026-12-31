@@ -17,6 +17,10 @@ pub enum Language {
     Jsx,
     Python,
     Go,
+    C,
+    Cpp,
+    Json,
+    Toml,
 }
 
 impl Language {
@@ -30,35 +34,45 @@ impl Language {
             "jsx" => Some(Self::Jsx),
             "py" | "pyi" => Some(Self::Python),
             "go" => Some(Self::Go),
+            "c" | "h" => Some(Self::C),
+            "cpp" | "cc" | "cxx" | "hpp" | "hh" | "hxx" | "ipp" | "tpp" => Some(Self::Cpp),
+            "json" => Some(Self::Json),
+            "toml" => Some(Self::Toml),
             _ => None,
         }
     }
 
-    pub fn ts_language(self) -> TsLanguage {
+    pub fn ts_language(self) -> Option<TsLanguage> {
         match self {
-            Self::Rust => tree_sitter_rust::LANGUAGE.into(),
-            Self::TypeScript => tree_sitter_typescript::LANGUAGE_TYPESCRIPT.into(),
-            Self::Tsx => tree_sitter_typescript::LANGUAGE_TSX.into(),
-            Self::JavaScript | Self::Jsx => tree_sitter_javascript::LANGUAGE.into(),
-            Self::Python => tree_sitter_python::LANGUAGE.into(),
-            Self::Go => tree_sitter_go::LANGUAGE.into(),
+            Self::Rust => Some(tree_sitter_rust::LANGUAGE.into()),
+            Self::TypeScript => Some(tree_sitter_typescript::LANGUAGE_TYPESCRIPT.into()),
+            Self::Tsx => Some(tree_sitter_typescript::LANGUAGE_TSX.into()),
+            Self::JavaScript | Self::Jsx => Some(tree_sitter_javascript::LANGUAGE.into()),
+            Self::Python => Some(tree_sitter_python::LANGUAGE.into()),
+            Self::Go => Some(tree_sitter_go::LANGUAGE.into()),
+            Self::C => Some(tree_sitter_c::LANGUAGE.into()),
+            Self::Cpp => Some(tree_sitter_cpp::LANGUAGE.into()),
+            Self::Json => Some(tree_sitter_json::LANGUAGE.into()),
+            Self::Toml => None,
         }
     }
 
     pub fn separator(self) -> &'static str {
         match self {
-            Self::Rust => "::",
+            Self::Rust | Self::C | Self::Cpp => "::",
             Self::TypeScript
             | Self::Tsx
             | Self::JavaScript
             | Self::Jsx
             | Self::Python
-            | Self::Go => ".",
+            | Self::Go
+            | Self::Json
+            | Self::Toml => ".",
         }
     }
 
     pub fn uses_braces(self) -> bool {
-        !matches!(self, Self::Python)
+        !matches!(self, Self::Python | Self::Toml)
     }
 
     pub fn as_str(self) -> &'static str {
@@ -70,8 +84,29 @@ impl Language {
             Self::Jsx => "jsx",
             Self::Python => "python",
             Self::Go => "go",
+            Self::C => "c",
+            Self::Cpp => "cpp",
+            Self::Json => "json",
+            Self::Toml => "toml",
         }
     }
+}
+
+/// Returns true for well-known JSON-with-comments config files (`tsconfig.json`, `plugin.json`, etc.).
+pub fn is_jsonc_path(path_label: &str) -> bool {
+    let Some(name) = Path::new(path_label)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .map(|s| s.to_ascii_lowercase())
+    else {
+        return false;
+    };
+    name.starts_with("tsconfig")
+        || name.starts_with("jsconfig")
+        || matches!(
+            name.as_str(),
+            "plugin.json" | "settings.json" | "launch.json" | "tasks.json" | "keybindings.json"
+        )
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -162,9 +197,14 @@ pub struct Outline {
 }
 
 pub fn parse_source(source: &str, lang: Language, path_label: &str) -> Result<Tree> {
+    let ts_lang = lang
+        .ts_language()
+        .ok_or_else(|| SympatchError::ParseFailed {
+            path: path_label.to_string(),
+        })?;
     let mut parser = Parser::new();
     parser
-        .set_language(&lang.ts_language())
+        .set_language(&ts_lang)
         .map_err(|_| SympatchError::ParseFailed {
             path: path_label.to_string(),
         })?;
@@ -173,6 +213,52 @@ pub fn parse_source(source: &str, lang: Language, path_label: &str) -> Result<Tr
         .ok_or_else(|| SympatchError::ParseFailed {
             path: path_label.to_string(),
         })
+}
+
+/// Validate syntax for any supported language (Tree-sitter AST languages + TOML).
+pub fn check_syntax_errors(
+    source: &str,
+    lang: Language,
+    path_label: &str,
+) -> Result<Vec<SyntaxErrorInfo>> {
+    if lang == Language::Toml {
+        return Ok(find_toml_syntax_errors(source));
+    }
+    let tree = parse_source(source, lang, path_label)?;
+    Ok(find_syntax_errors(&tree, source))
+}
+
+fn find_toml_syntax_errors(source: &str) -> Vec<SyntaxErrorInfo> {
+    match toml::from_str::<toml::Value>(source) {
+        Ok(_) => Vec::new(),
+        Err(err) => {
+            let byte_offset = err.span().map(|s| s.start).unwrap_or(0).min(source.len());
+            let (line, column) = line_col_at(source, byte_offset);
+            let snippet = source
+                .lines()
+                .nth(line.saturating_sub(1))
+                .unwrap_or("")
+                .trim()
+                .chars()
+                .take(120)
+                .collect();
+            vec![SyntaxErrorInfo {
+                line,
+                column,
+                kind: format!("TOML_ERROR: {}", err.message()),
+                snippet,
+            }]
+        }
+    }
+}
+
+fn line_col_at(source: &str, byte_offset: usize) -> (usize, usize) {
+    let clamped = byte_offset.min(source.len());
+    let prefix = &source[..clamped];
+    let line = prefix.bytes().filter(|&b| b == b'\n').count() + 1;
+    let last_nl = prefix.rfind('\n').map(|p| p + 1).unwrap_or(0);
+    let column = prefix[last_nl..].chars().count() + 1;
+    (line, column)
 }
 
 /// Collect all `ERROR` and `MISSING` syntax nodes from a Tree-sitter syntax tree.
@@ -230,19 +316,29 @@ pub fn find_syntax_errors(tree: &Tree, source: &str) -> Vec<SyntaxErrorInfo> {
 
 /// Index all top-level and nested symbols in `source`.
 pub fn index_source(source: &str, lang: Language, path_label: &str) -> Result<Outline> {
-    let tree = parse_source(source, lang, path_label)?;
-    let syntax_errors = find_syntax_errors(&tree, source);
     let mut symbols = Vec::new();
-    let mut scope: Vec<String> = Vec::new();
-
-    match lang {
-        Language::Rust => collect_rust(tree.root_node(), source, &mut scope, &mut symbols),
-        Language::TypeScript | Language::Tsx | Language::JavaScript | Language::Jsx => {
-            collect_ts_js(tree.root_node(), source, lang, &mut scope, &mut symbols)
+    let syntax_errors = if lang == Language::Toml {
+        collect_toml_sections(source, &mut symbols);
+        find_toml_syntax_errors(source)
+    } else {
+        let tree = parse_source(source, lang, path_label)?;
+        let errs = find_syntax_errors(&tree, source);
+        let mut scope: Vec<String> = Vec::new();
+        match lang {
+            Language::Rust => collect_rust(tree.root_node(), source, &mut scope, &mut symbols),
+            Language::TypeScript | Language::Tsx | Language::JavaScript | Language::Jsx => {
+                collect_ts_js(tree.root_node(), source, lang, &mut scope, &mut symbols)
+            }
+            Language::Python => collect_python(tree.root_node(), source, &mut scope, &mut symbols),
+            Language::Go => collect_go(tree.root_node(), source, &scope, &mut symbols),
+            Language::C | Language::Cpp => {
+                collect_c_cpp(tree.root_node(), source, lang, &mut scope, &mut symbols)
+            }
+            Language::Json => collect_json(tree.root_node(), source, &mut symbols),
+            Language::Toml => unreachable!(),
         }
-        Language::Python => collect_python(tree.root_node(), source, &mut scope, &mut symbols),
-        Language::Go => collect_go(tree.root_node(), source, &scope, &mut symbols),
-    }
+        errs
+    };
 
     // Assign deterministic occurrence ordinals per qualified_name.
     let mut counts: HashMap<String, usize> = HashMap::new();
@@ -457,7 +553,8 @@ fn leading_start_byte(node: Node<'_>, source: &str, lang: Language) -> usize {
                 matches!(prev.kind(), "comment" | "decorator")
             }
             Language::Python => matches!(prev.kind(), "comment" | "decorator"),
-            Language::Go => prev.kind() == "comment",
+            Language::Go | Language::C | Language::Cpp | Language::Json => prev.kind() == "comment",
+            Language::Toml => false,
         };
 
         if !is_attached {
@@ -1020,6 +1117,420 @@ fn go_receiver_type(method_node: Node<'_>, source: &str) -> Option<String> {
             let raw = node_text(ty, source).trim();
             let stripped = raw.trim_start_matches('*').trim();
             return Some(stripped.to_string());
+        }
+    }
+    None
+}
+
+// ============================================================================
+// C / C++
+// ============================================================================
+
+fn collect_c_cpp(
+    node: Node<'_>,
+    source: &str,
+    lang: Language,
+    scope: &mut Vec<String>,
+    out: &mut Vec<Symbol>,
+) {
+    let mut cursor = node.walk();
+    for child in node.children(&mut cursor) {
+        index_c_cpp_node(child, child, source, lang, scope, out);
+    }
+}
+
+fn index_c_cpp_node(
+    outer: Node<'_>,
+    inner: Node<'_>,
+    source: &str,
+    lang: Language,
+    scope: &mut Vec<String>,
+    out: &mut Vec<Symbol>,
+) {
+    match inner.kind() {
+        "template_declaration" => {
+            let mut cur = inner.walk();
+            for ch in inner.children(&mut cur) {
+                if matches!(
+                    ch.kind(),
+                    "function_definition" | "class_specifier" | "struct_specifier"
+                ) {
+                    index_c_cpp_node(outer, ch, source, lang, scope, out);
+                    break;
+                }
+            }
+        }
+        "linkage_specification" => {
+            if let Some(body) = inner.child_by_field_name("body") {
+                collect_c_cpp(body, source, lang, scope, out);
+            }
+        }
+        "namespace_definition" => {
+            let name = inner
+                .child_by_field_name("name")
+                .map(|n| clean_type_name(node_text(n, source)))
+                .unwrap_or_else(|| "anonymous".to_string());
+            let qname = make_qualified(scope, &name, "::");
+            let full_start = leading_start_byte(outer, source, lang);
+            let body = inner.child_by_field_name("body");
+            out.push(build_symbol(
+                source,
+                name.clone(),
+                qname,
+                SymbolKind::Module,
+                outer,
+                full_start,
+                body,
+            ));
+            if let Some(b) = body {
+                scope.push(name);
+                collect_c_cpp(b, source, lang, scope, out);
+                scope.pop();
+            }
+        }
+        "declaration" | "field_declaration" => {
+            // Look for top-level `struct Foo { ... };` / `class Bar { ... };` / `enum Baz { ... };`
+            let mut cur = inner.walk();
+            for ch in inner.children(&mut cur) {
+                if matches!(
+                    ch.kind(),
+                    "struct_specifier" | "class_specifier" | "enum_specifier"
+                ) && ch.child_by_field_name("body").is_some()
+                {
+                    index_c_cpp_node(outer, ch, source, lang, scope, out);
+                }
+            }
+        }
+        "struct_specifier" | "class_specifier" => {
+            if let (Some(name_node), Some(body)) = (
+                inner.child_by_field_name("name"),
+                inner.child_by_field_name("body"),
+            ) {
+                let name = clean_type_name(node_text(name_node, source));
+                let qname = make_qualified(scope, &name, "::");
+                let full_start = leading_start_byte(outer, source, lang);
+                let kind = if inner.kind() == "class_specifier" {
+                    SymbolKind::Class
+                } else {
+                    SymbolKind::Struct
+                };
+                out.push(build_symbol(
+                    source,
+                    name.clone(),
+                    qname,
+                    kind,
+                    outer,
+                    full_start,
+                    Some(body),
+                ));
+                if lang == Language::Cpp {
+                    scope.push(name);
+                    collect_c_cpp(body, source, lang, scope, out);
+                    scope.pop();
+                }
+            }
+        }
+        "enum_specifier" => {
+            if let (Some(name_node), Some(body)) = (
+                inner.child_by_field_name("name"),
+                inner.child_by_field_name("body"),
+            ) {
+                let name = clean_type_name(node_text(name_node, source));
+                let qname = make_qualified(scope, &name, "::");
+                let full_start = leading_start_byte(outer, source, lang);
+                out.push(build_symbol(
+                    source,
+                    name,
+                    qname,
+                    SymbolKind::Enum,
+                    outer,
+                    full_start,
+                    Some(body),
+                ));
+            }
+        }
+        "function_definition" => {
+            if let Some(decl) = inner.child_by_field_name("declarator")
+                && let Some((leaf, qualified_raw)) = extract_c_cpp_func_name(decl, source)
+            {
+                let is_method = !scope.is_empty() || qualified_raw.contains("::");
+                let kind = if is_method {
+                    SymbolKind::Method
+                } else {
+                    SymbolKind::Function
+                };
+                let qname = make_qualified(scope, &qualified_raw, "::");
+                let full_start = leading_start_byte(outer, source, lang);
+                let body = inner.child_by_field_name("body");
+                out.push(build_symbol(
+                    source, leaf, qname, kind, outer, full_start, body,
+                ));
+            }
+        }
+        "type_definition" => {
+            if let Some(decl) = inner.child_by_field_name("declarator")
+                && let Some(name) = extract_c_cpp_leaf_ident(decl, source)
+            {
+                let qname = make_qualified(scope, &name, "::");
+                let full_start = leading_start_byte(outer, source, lang);
+                out.push(build_symbol(
+                    source,
+                    name,
+                    qname,
+                    SymbolKind::TypeAlias,
+                    outer,
+                    full_start,
+                    None,
+                ));
+            }
+        }
+        "preproc_function_def" => {
+            if let Some(name_node) = inner.child_by_field_name("name") {
+                let name = node_text(name_node, source).to_string();
+                let qname = make_qualified(scope, &name, "::");
+                let full_start = leading_start_byte(outer, source, lang);
+                out.push(build_symbol(
+                    source,
+                    name,
+                    qname,
+                    SymbolKind::Macro,
+                    outer,
+                    full_start,
+                    None,
+                ));
+            }
+        }
+        _ => {}
+    }
+}
+
+fn extract_c_cpp_func_name(node: Node<'_>, source: &str) -> Option<(String, String)> {
+    match node.kind() {
+        "identifier" | "field_identifier" | "destructor_name" | "operator_name" => {
+            let s = clean_type_name(node_text(node, source));
+            Some((s.clone(), s))
+        }
+        "qualified_identifier" => {
+            let full = clean_type_name(node_text(node, source));
+            let leaf = full.rsplit("::").next().unwrap_or(&full).to_string();
+            Some((leaf, full))
+        }
+        "function_declarator"
+        | "pointer_declarator"
+        | "reference_declarator"
+        | "parenthesized_declarator"
+        | "attributed_declarator" => {
+            if let Some(inner) = node.child_by_field_name("declarator") {
+                return extract_c_cpp_func_name(inner, source);
+            }
+            let mut cur = node.walk();
+            for ch in node.children(&mut cur) {
+                if let Some(res) = extract_c_cpp_func_name(ch, source) {
+                    return Some(res);
+                }
+            }
+            None
+        }
+        _ => None,
+    }
+}
+
+fn extract_c_cpp_leaf_ident(node: Node<'_>, source: &str) -> Option<String> {
+    if matches!(node.kind(), "type_identifier" | "identifier") {
+        return Some(node_text(node, source).to_string());
+    }
+    if let Some(inner) = node.child_by_field_name("declarator") {
+        return extract_c_cpp_leaf_ident(inner, source);
+    }
+    let mut cur = node.walk();
+    for ch in node.children(&mut cur) {
+        if let Some(id) = extract_c_cpp_leaf_ident(ch, source) {
+            return Some(id);
+        }
+    }
+    None
+}
+
+// ============================================================================
+// JSON
+// ============================================================================
+
+fn collect_json(root: Node<'_>, source: &str, out: &mut Vec<Symbol>) {
+    let mut cur = root.walk();
+    for child in root.children(&mut cur) {
+        if child.kind() == "object" {
+            let mut obj_cur = child.walk();
+            for member in child.children(&mut obj_cur) {
+                if member.kind() == "pair"
+                    && let Some(key_node) = member.child_by_field_name("key")
+                {
+                    let raw_key = node_text(key_node, source).trim();
+                    let name = raw_key
+                        .strip_prefix('"')
+                        .and_then(|s| s.strip_suffix('"'))
+                        .unwrap_or(raw_key)
+                        .to_string();
+                    let val_node = member.child_by_field_name("value");
+                    let body = val_node.filter(|v| v.kind() == "object");
+                    let full_start = leading_start_byte(member, source, Language::Json);
+                    out.push(build_symbol(
+                        source,
+                        name.clone(),
+                        name,
+                        SymbolKind::Const,
+                        member,
+                        full_start,
+                        body,
+                    ));
+                }
+            }
+        }
+    }
+}
+
+// ============================================================================
+// TOML
+// ============================================================================
+
+fn collect_toml_sections(source: &str, out: &mut Vec<Symbol>) {
+    // Track line spans: (start_byte, end_byte_no_eol, end_byte_with_eol)
+    let mut lines: Vec<(usize, usize, usize)> = Vec::new();
+    let bytes = source.as_bytes();
+    let mut start = 0usize;
+    for (i, &b) in bytes.iter().enumerate() {
+        if b == b'\n' {
+            let end_no_eol = if i > start && bytes[i - 1] == b'\r' {
+                i - 1
+            } else {
+                i
+            };
+            lines.push((start, end_no_eol, i + 1));
+            start = i + 1;
+        }
+    }
+    if start < bytes.len() {
+        lines.push((start, bytes.len(), bytes.len()));
+    }
+
+    // Locate section header lines `[table]` and `[[array_table]]` outside multiline strings.
+    let mut headers: Vec<(usize, String)> = Vec::new();
+    let mut in_triple: Option<&'static str> = None;
+
+    for (idx, &(ls, le, _)) in lines.iter().enumerate() {
+        let line = &source[ls..le];
+        if let Some(delim) = in_triple {
+            if line.contains(delim) {
+                in_triple = None;
+            }
+            continue;
+        }
+        let trimmed = line.trim();
+        if let Some(name) = parse_toml_header_name(trimmed) {
+            headers.push((idx, name));
+            continue;
+        }
+        // Track multiline string openings (odd count of """ or ''' on a line).
+        if line.matches("\"\"\"").count() % 2 == 1 {
+            in_triple = Some("\"\"\"");
+        } else if line.matches("'''").count() % 2 == 1 {
+            in_triple = Some("'''");
+        }
+    }
+
+    for h_pos in 0..headers.len() {
+        let (line_idx, ref name) = headers[h_pos];
+        let next_header_line = headers
+            .get(h_pos + 1)
+            .map(|(idx, _)| *idx)
+            .unwrap_or(lines.len());
+
+        // Walk backwards over contiguous leading `#` comments.
+        let mut full_line_idx = line_idx;
+        while full_line_idx > 0 {
+            let (ps, pe, _) = lines[full_line_idx - 1];
+            if source[ps..pe].trim_start().starts_with('#') {
+                full_line_idx -= 1;
+            } else {
+                break;
+            }
+        }
+
+        // End at the last non-blank line before the next section header (excluding comments
+        // immediately attached to the next header).
+        let mut end_line_idx = next_header_line.saturating_sub(1);
+        if next_header_line < lines.len() {
+            while end_line_idx > line_idx {
+                let (ps, pe, _) = lines[end_line_idx];
+                if source[ps..pe].trim_start().starts_with('#') {
+                    end_line_idx -= 1;
+                } else {
+                    break;
+                }
+            }
+        }
+        while end_line_idx > line_idx {
+            let (ps, pe, _) = lines[end_line_idx];
+            if source[ps..pe].trim().is_empty() {
+                end_line_idx -= 1;
+            } else {
+                break;
+            }
+        }
+
+        let core_start = lines[line_idx].0;
+        let full_start = lines[full_line_idx].0;
+        let end_byte = lines[end_line_idx].1;
+        let span = ByteSpan {
+            start: core_start,
+            end: end_byte,
+        };
+        let full_span = ByteSpan {
+            start: full_start,
+            end: end_byte,
+        };
+        let signature = source[lines[line_idx].0..lines[line_idx].1]
+            .trim()
+            .to_string();
+        let sym_hash = hash::symbol_hash(&source[full_span.start..full_span.end]);
+
+        out.push(Symbol {
+            name: name.clone(),
+            qualified_name: name.clone(),
+            kind: SymbolKind::Module,
+            span,
+            full_span,
+            body_span: None,
+            start_line: full_line_idx + 1,
+            end_line: end_line_idx + 1,
+            signature,
+            symbol_hash: sym_hash,
+            occurrence: 0,
+        });
+    }
+}
+
+fn parse_toml_header_name(trimmed: &str) -> Option<String> {
+    // Strip trailing inline `# comment` outside quotes/brackets.
+    let without_comment = match trimmed.find('#') {
+        Some(pos) => trimmed[..pos].trim_end(),
+        None => trimmed,
+    };
+    if let Some(inner) = without_comment
+        .strip_prefix("[[")
+        .and_then(|s| s.strip_suffix("]]"))
+    {
+        let name = inner.trim();
+        if !name.is_empty() {
+            return Some(name.to_string());
+        }
+    } else if let Some(inner) = without_comment
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        && !inner.starts_with('[')
+    {
+        let name = inner.trim();
+        if !name.is_empty() {
+            return Some(name.to_string());
         }
     }
     None

@@ -143,7 +143,7 @@ fn tool_definitions() -> Value {
                 "type": "object",
                 "required": ["path"],
                 "properties": {
-                    "path": { "type": "string", "description": "Path to the source file (.rs, .ts, .tsx, .js, .jsx, .py, .go)." }
+                    "path": { "type": "string", "description": "Path to the source file (.rs, .ts, .tsx, .js, .jsx, .py, .go, .c, .h, .cpp, .hpp, .json, .toml)." }
                 }
             }
         },

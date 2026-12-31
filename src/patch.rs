@@ -8,7 +8,7 @@ use crate::indent::{
     reindent_block,
 };
 use crate::lang::{
-    ByteSpan, Language, Symbol, SymbolKind, find_syntax_errors, index_source, parse_source,
+    ByteSpan, Language, Symbol, SymbolKind, check_syntax_errors, index_source, parse_source,
     resolve_symbol,
 };
 
@@ -210,8 +210,6 @@ pub fn apply_ops_in_memory(
         });
     }
 
-    let before_tree = parse_source(source, lang, path_label)?;
-    let baseline_errors = find_syntax_errors(&before_tree, source).len();
     let eol = detect_eol(source);
     let indent_unit = detect_indent_unit(source);
     let before_file_hash = hash::file_hash(source);
@@ -221,15 +219,18 @@ pub fn apply_ops_in_memory(
         current = apply_single_op(&current, lang, path_label, op, eol, &indent_unit)?;
     }
 
-    let after_tree = parse_source(&current, lang, path_label)?;
-    let after_errors = find_syntax_errors(&after_tree, &current);
+    let after_errors = check_syntax_errors(&current, lang, path_label)?;
     let syntax_valid = after_errors.is_empty();
 
-    if !options.allow_syntax_errors && after_errors.len() > baseline_errors {
-        return Err(SympatchError::SyntaxErrorIntroduced {
-            path: path_label.to_string(),
-            errors: after_errors,
-        });
+    // Lazy baseline parse: only parse `source` when `after_errors` is non-empty (saves 50% parse work on valid edits).
+    if !options.allow_syntax_errors && !after_errors.is_empty() {
+        let baseline_errors = check_syntax_errors(source, lang, path_label)?.len();
+        if after_errors.len() > baseline_errors {
+            return Err(SympatchError::SyntaxErrorIntroduced {
+                path: path_label.to_string(),
+                errors: after_errors,
+            });
+        }
     }
 
     let after_file_hash = hash::file_hash(&current);
@@ -795,6 +796,11 @@ fn do_rename_symbol(
     scope_query: Option<&str>,
     expected_symbol_hash: Option<&str>,
 ) -> Result<String> {
+    if lang.ts_language().is_none() {
+        return Err(SympatchError::InvalidOperation {
+            message: format!("rename_symbol is not supported for {} files", lang.as_str()),
+        });
+    }
     if !is_valid_identifier(new_name) {
         return Err(SympatchError::InvalidOperation {
             message: format!("invalid identifier for rename: '{new_name}'"),
@@ -886,6 +892,7 @@ fn is_identifier_node_kind(kind: &str) -> bool {
         "identifier"
             | "type_identifier"
             | "field_identifier"
+            | "namespace_identifier"
             | "property_identifier"
             | "shorthand_property_identifier"
             | "shorthand_property_identifier_pattern"
