@@ -6,11 +6,13 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::error::SympatchError;
+use crate::history;
 use crate::merge::{
     BatchPatchRequest, FilePatchRequest, outline_file, patch_batch, patch_file,
     read_symbol_from_file,
 };
 use crate::patch::PatchOp;
+use crate::refs;
 use crate::stats;
 
 const PROTOCOL_VERSION: &str = "2024-11-05";
@@ -180,7 +182,7 @@ fn tool_definitions() -> Value {
                     "ops": {
                         "type": "array",
                         "minItems": 1,
-                        "description": "Ordered list of AST patch operations (replace_symbol, replace_body, insert_before, insert_after, insert_inside, delete_symbol, rename_symbol).",
+                        "description": "Ordered list of AST patch operations (replace_symbol, replace_body, insert_before, insert_after, insert_inside, delete_symbol, rename_symbol, ensure_import).",
                         "items": { "type": "object" }
                     },
                     "base_file_hash": {
@@ -223,6 +225,32 @@ fn tool_definitions() -> Value {
                     "reset": { "type": "boolean", "default": false }
                 }
             }
+        },
+        {
+            "name": "sympatch_undo",
+            "description": "Atomically undo a recent sympatch_patch or sympatch_batch transaction with CAS hash verification, or list available undo history entries.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "list": { "type": "boolean", "default": false, "description": "List recent undoable transactions instead of reverting." },
+                    "id": { "type": "string", "description": "Optional specific undo entry id (defaults to latest)." },
+                    "force": { "type": "boolean", "default": false, "description": "Bypass CAS check if file changed since the transaction." },
+                    "dry_run": { "type": "boolean", "default": false }
+                }
+            }
+        },
+        {
+            "name": "sympatch_refs",
+            "description": "Find exact Tree-sitter AST identifier references across a file or directory (skips comments, string literals, and build directories) with enclosing symbol names and hashes.",
+            "inputSchema": {
+                "type": "object",
+                "required": ["path", "identifier"],
+                "properties": {
+                    "path": { "type": "string", "description": "File or root directory to search." },
+                    "identifier": { "type": "string", "description": "Exact identifier name to find." },
+                    "max_results": { "type": "integer", "minimum": 1, "default": 200 }
+                }
+            }
         }
     ])
 }
@@ -231,6 +259,26 @@ fn tool_definitions() -> Value {
 struct StatsArgs {
     #[serde(default)]
     reset: bool,
+}
+
+#[derive(Debug, Deserialize)]
+struct UndoArgs {
+    #[serde(default)]
+    list: bool,
+    #[serde(default)]
+    id: Option<String>,
+    #[serde(default)]
+    force: bool,
+    #[serde(default)]
+    dry_run: bool,
+}
+
+#[derive(Debug, Deserialize)]
+struct RefsArgs {
+    path: PathBuf,
+    identifier: String,
+    #[serde(default)]
+    max_results: Option<usize>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -441,6 +489,28 @@ fn handle_tool_call(params: &Value) -> std::result::Result<Value, JsonRpcError> 
             };
             report.map(|r| serde_json::to_value(r).unwrap())
         }
+        "sympatch_undo" => {
+            let args: UndoArgs = serde_json::from_value(arguments).map_err(|e| JsonRpcError {
+                code: -32602,
+                message: format!("invalid arguments for sympatch_undo: {e}"),
+                data: None,
+            })?;
+            if args.list {
+                history::list_entries().map(|entries| json!({ "entries": entries }))
+            } else {
+                history::undo_transaction(args.id.as_deref(), args.force, args.dry_run)
+                    .map(|r| serde_json::to_value(r).unwrap())
+            }
+        }
+        "sympatch_refs" => {
+            let args: RefsArgs = serde_json::from_value(arguments).map_err(|e| JsonRpcError {
+                code: -32602,
+                message: format!("invalid arguments for sympatch_refs: {e}"),
+                data: None,
+            })?;
+            refs::find_references(&args.path, &args.identifier, args.max_results)
+                .map(|r| serde_json::to_value(r).unwrap())
+        }
         unknown => {
             return Err(JsonRpcError {
                 code: -32601,
@@ -511,7 +581,7 @@ mod tests {
         assert_eq!(responses[0]["result"]["serverInfo"]["name"], "sympatch");
 
         let tools = responses[1]["result"]["tools"].as_array().unwrap();
-        assert_eq!(tools.len(), 5);
+        assert_eq!(tools.len(), 7);
 
         let outline_text = responses[2]["result"]["content"][0]["text"]
             .as_str()

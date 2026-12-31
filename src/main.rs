@@ -8,6 +8,7 @@ use clap::{Parser, Subcommand, ValueEnum};
 use serde_json::json;
 
 use sympatch::error::{Result, SympatchError};
+use sympatch::history;
 use sympatch::hook;
 use sympatch::mcp;
 use sympatch::merge::{
@@ -15,6 +16,7 @@ use sympatch::merge::{
     read_symbol_from_file,
 };
 use sympatch::patch::{InsertPosition, PatchOp};
+use sympatch::refs;
 use sympatch::stats;
 
 #[derive(Debug, Parser)]
@@ -52,7 +54,7 @@ enum Command {
         path: PathBuf,
         #[arg(long, value_enum)]
         op: OpKind,
-        #[arg(long)]
+        #[arg(long, default_value = "")]
         symbol: String,
         #[arg(long, conflicts_with = "content_file")]
         content: Option<String>,
@@ -101,6 +103,28 @@ enum Command {
         #[arg(long)]
         json: bool,
     },
+    /// Undo a recent sympatch patch or batch transaction with CAS verification (or list history).
+    Undo {
+        #[arg(long)]
+        list: bool,
+        #[arg(long)]
+        id: Option<String>,
+        #[arg(long)]
+        force: bool,
+        #[arg(long)]
+        dry_run: bool,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Find exact AST identifier references across a file or directory (skipping comments & strings).
+    Refs {
+        path: PathBuf,
+        identifier: String,
+        #[arg(long)]
+        max_results: Option<usize>,
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -118,6 +142,7 @@ enum OpKind {
     InsertInside,
     DeleteSymbol,
     RenameSymbol,
+    EnsureImport,
 }
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
@@ -135,6 +160,8 @@ fn main() -> ExitCode {
             | Command::Patch { json: true, .. }
             | Command::Apply { json: true, .. }
             | Command::Stats { json: true, .. }
+            | Command::Undo { json: true, .. }
+            | Command::Refs { json: true, .. }
     );
 
     match run(cli) {
@@ -519,6 +546,77 @@ fn run(cli: Cli) -> Result<()> {
             }
             Ok(())
         }
+        Command::Undo {
+            list,
+            id,
+            force,
+            dry_run,
+            json: as_json,
+        } => {
+            if list {
+                let entries = history::list_entries()?;
+                if as_json {
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&json!({ "entries": entries })).unwrap()
+                    );
+                } else if entries.is_empty() {
+                    println!("No undo history entries.");
+                } else {
+                    for e in entries {
+                        println!("{} ({} file(s))", e.id, e.files.len());
+                        for f in e.files {
+                            println!("  {}  {} -> {}", f.path, f.before_hash, f.after_hash);
+                        }
+                    }
+                }
+            } else {
+                let res = history::undo_transaction(id.as_deref(), force, dry_run)?;
+                if as_json {
+                    println!("{}", serde_json::to_string_pretty(&res).unwrap());
+                } else {
+                    for f in &res.results {
+                        if !f.diff.is_empty() {
+                            print!("{}", f.diff);
+                        }
+                    }
+                    eprintln!(
+                        "sympatch undo: entry={} restored={} dry_run={}",
+                        res.entry_id, res.files_restored, res.dry_run
+                    );
+                }
+            }
+            Ok(())
+        }
+        Command::Refs {
+            path,
+            identifier,
+            max_results,
+            json: as_json,
+        } => {
+            let report = refs::find_references(&path, &identifier, max_results)?;
+            if as_json {
+                println!("{}", serde_json::to_string_pretty(&report).unwrap());
+            } else {
+                println!(
+                    "sympatch refs '{}' in {} ({} hits across {}/{} parsed/scanned files{})",
+                    report.identifier,
+                    report.root,
+                    report.total_hits,
+                    report.files_parsed,
+                    report.files_scanned,
+                    if report.truncated { ", truncated" } else { "" }
+                );
+                for h in &report.hits {
+                    let sym = h.enclosing_symbol.as_deref().unwrap_or("<top-level>");
+                    println!(
+                        "  {}:{}:{}  [{}]  {}",
+                        h.path, h.line, h.column, sym, h.snippet
+                    );
+                }
+            }
+            Ok(())
+        }
     }
 }
 
@@ -581,6 +679,9 @@ fn build_cli_op(
             })?,
             scope,
             expected_symbol_hash,
+        },
+        OpKind::EnsureImport => PatchOp::EnsureImport {
+            import: need_content()?,
         },
     })
 }
