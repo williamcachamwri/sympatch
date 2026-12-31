@@ -44,19 +44,22 @@ All edits target symbols by qualified path (for example `Service::bump`, `impl S
 - `insert_inside` — insert a member at `top` or `bottom` inside a container (`impl`, `struct`, `enum`, `trait`, `mod`, `class`, `interface`).
 - `delete_symbol` — remove a symbol along with its attached leading docs/attributes and collapse excess blank lines.
 - `rename_symbol` — rename identifier AST nodes across a file or within a single symbol `scope`, skipping comments and string literals.
+- `ensure_import` — idempotently insert a missing import/include/use statement at the right language-aware header position across Rust, TS/JS, Python, Go (grouped `import (...)` and single), C/C++, Java, C#, PHP, Ruby, and Bash. Commutative under concurrent auto-merge so parallel agents can add distinct imports without `STALE_FILE` conflicts.
 
 ## Safety and concurrency guarantees
 
 - **Pre-write syntax guard**: Every patch is re-parsed in memory with Tree-sitter before writing. If the edit introduces any new `ERROR` or `MISSING` syntax nodes relative to the original file, the write is rejected with line/column diagnostics and the file on disk is untouched (override with `--allow-syntax-errors` / `allow_syntax_errors: true`).
-- **EOL and indentation fidelity**: Detects `\r\n` vs `\n` and indentation width (`\t`, 2 spaces, or 4 spaces), normalizing inserted blocks so CRLF files stay CRLF and indentation drift does not break patches.
+- **EOL, UTF-8 BOM, and indentation fidelity**: Detects `\r\n` vs `\n`, preserves leading UTF-8 BOM (`\u{FEFF}`) across indexing, patching, renaming, and `PreToolUse` hook writes, preserves file permissions on atomic write, and normalizes indentation width (`\t`, 2 spaces, or 4 spaces).
 - **Ambiguity rejection**: If a short symbol name matches multiple nodes (for example `Alpha.run` and `Beta.run`), `sympatch` refuses to guess and returns the exact candidate paths and line numbers.
 - **Concurrent symbol-level CAS auto-merge**:
-  - `outline` and `read` return both `file_hash` and per-symbol `symbol_hash` (16-hex BLAKE3).
+  - `outline`, `read`, and `refs` return both `file_hash` and per-symbol `symbol_hash` (16-hex BLAKE3).
   - Under an exclusive OS advisory lock (`std::fs::File::lock`) plus atomic write-temp-and-rename:
-    - If `base_file_hash` drifted because another agent edited a *different* symbol, and every symbol touched by the incoming patch still matches its `expected_symbol_hash`, `sympatch` rebases and applies the patch onto the latest file (`merged_concurrently: true`).
+    - If `base_file_hash` drifted because another agent edited a *different* symbol, and every symbol touched by the incoming patch still matches its `expected_symbol_hash` (or the op is commutative `ensure_import`), `sympatch` rebases and applies the patch onto the latest file (`merged_concurrently: true`).
     - If the *same* symbol was modified or deleted concurrently, `sympatch` rejects with `SYMBOL_CONFLICT` and returns the current disk source and new `symbol_hash`.
     - If `base_file_hash` drifted and no `expected_symbol_hash` was supplied (or the op is an unscoped file-wide rename), `sympatch` rejects with `STALE_FILE` rather than risking a silent overwrite or partial rename.
-- **Atomic multi-file batch transactions**: `apply` / `sympatch_batch` acquires locks in sorted canonical path order (preventing deadlocks), validates every file completely in memory before writing, and rolls back written files from original snapshots if a mid-commit I/O error occurs.
+- **Atomic multi-file batch transactions & CAS-protected rolling undo**: `apply` / `sympatch_batch` acquires locks in sorted canonical path order (preventing deadlocks), validates every file completely in memory before writing, records a rolling 20-entry undo journal (`SYMPATCH_HISTORY_DIR` → `$PLUGIN_DATA/history` → `~/.sympatch/history`), and rolls back written files if a mid-commit I/O error occurs. `sympatch undo` / `sympatch_undo` verifies `disk_hash == after_hash` before restoring unless `force` is set.
+- **Cross-file AST reference search (`refs` / `sympatch_refs`)**: Scans a file or repository with a fast byte-substring pre-filter before Tree-sitter parsing, skips comments, string literals, >512 KiB files, and build directories (`.git`, `target`, `node_modules`, etc.), and annotates every hit with its `file_hash`, `enclosing_symbol`, and `enclosing_symbol_hash`.
+- **Thread-local parser cache & single-pass multi-edit hook cache**: Reuses Tree-sitter `Parser` instances per language via `thread_local!` and computes line/token tables once per `edit_file` `Edits` batch in `PreToolUse`.
 
 ## Build
 
@@ -81,6 +84,18 @@ sympatch patch src/hash.rs \
   --symbol file_hash \
   --content 'blake3::hash(content.as_bytes()).to_hex()[..16].to_string()' \
   --dry-run
+
+# Find exact AST identifier references across a file or directory
+sympatch refs src strip_utf8_bom
+sympatch refs src strip_utf8_bom --max-results 100 --json
+
+# Idempotently add an import statement
+sympatch patch src/lib.rs --op ensure-import --content 'use std::sync::Arc;'
+
+# List or atomically undo recent sympatch transactions
+sympatch undo --list
+sympatch undo --dry-run
+sympatch undo
 
 # Apply a single-file or multi-file JSON patch spec from stdin
 sympatch apply - --json < patch_spec.json
@@ -138,6 +153,8 @@ Exposed MCP tools:
 - `sympatch_read`
 - `sympatch_patch`
 - `sympatch_batch`
+- `sympatch_undo`
+- `sympatch_refs`
 - `sympatch_stats`
 
 ## Antigravity `PreToolUse` hook
@@ -151,12 +168,12 @@ Exposed MCP tools:
 
 ## Measured performance
 
-Measured on Windows 10 x64 (`rustc 1.100.1`, `--release` with thin LTO, average of 20 CLI runs including OS process spawn):
+Measured on Windows 10 x64 (`rustc 1.100.1`, `--release` with `opt-level = 3`, thin LTO, `strip = "symbols"`, `panic = "abort"`, average of 20 CLI runs including OS process spawn):
 
-- Release binary size: **6.40 MB** (`6,710,272` bytes, statically linking all 5 Tree-sitter grammars).
-- `outline` on `src/lang.rs` (1,204 lines, 41,806 B): **5,991 B** text (**85.7% reduction**), **11,753 B** JSON (**71.9% reduction**), **13.02 ms** avg.
-- `outline` + `read do_replace_body` on `src/patch.rs` (1,095 lines, 35,133 B): **8,567 B** total vs 35,133 B full file (**75.6% byte reduction**), **10.95 ms** avg for `outline`.
-- `patch --dry-run --json` on `src/hash.rs` (parse + patch + re-parse syntax check + unified diff): **7.15 ms** avg.
+- Release binary size: **20.64 MB** (`21,642,240` bytes, statically linking 15 Tree-sitter grammars plus `toml` and `yaml-rust2` across 20 languages/formats).
+- `outline` + `read do_ensure_import` on `src/patch.rs` (1,615 lines, 55,241 B): **6,353 B** outline + **2,363 B** scoped symbol = **8,716 B** total (**84.2% byte reduction**), **14.37 ms** avg for `outline`.
+- `refs src strip_utf8_bom --json` across `src/` (16 files scanned, 5 parsed after substring pre-filter, 11 exact AST hits): **50.30 ms** avg.
+- `patch --dry-run --json` on `src/hash.rs` (parse + patch + re-parse syntax check + unified diff): **7.63 ms** avg.
 
 ## Limitations
 
