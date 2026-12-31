@@ -3,7 +3,7 @@ use std::io::{self, Read, Write};
 use std::path::Path;
 
 use serde::{Deserialize, Serialize};
-use serde_json::{Map, Value, json};
+use serde_json::{Map, Value};
 
 use crate::indent::{Eol, detect_eol, normalize_eol, reindent_block};
 use crate::lang::{Language, find_syntax_errors, parse_source};
@@ -83,20 +83,49 @@ pub fn evaluate_pre_tool_use_json(raw_json: &str) -> PreToolUseOutput {
 
 pub fn evaluate_tool_call(tool_call: &HookToolCall) -> PreToolUseOutput {
     let name = tool_call.name.to_ascii_lowercase();
-    match name.as_str() {
-        "edit_file" | "replace_file_content" | "multi_replace_file_content" => {
-            evaluate_edit_file(&tool_call.args)
-        }
-        "write_file" | "write_to_file" => evaluate_write_file(&tool_call.args),
-        _ => PreToolUseOutput::allow(),
+    if name.contains("run_command")
+        || name.contains("read_file")
+        || name.contains("view_file")
+        || name.contains("mcp")
+        || name.starts_with("sympatch")
+    {
+        return PreToolUseOutput::allow();
     }
+
+    let args = &tool_call.args;
+    let has_edit_args = get_key(args, &["Edits", "edits"]).is_some()
+        || (get_key(args, &["Target", "target"]).is_some()
+            && get_key(args, &["Replacement", "replacement"]).is_some());
+    let has_write_args =
+        get_key(args, &["Content", "content", "CodeContent", "codeContent"]).is_some();
+
+    if has_edit_args
+        || matches!(
+            name.as_str(),
+            "edit_file" | "replace_file_content" | "multi_replace_file_content"
+        )
+    {
+        return evaluate_edit_file(args);
+    }
+
+    if has_write_args || matches!(name.as_str(), "write_file" | "write_to_file") {
+        return evaluate_write_file(args);
+    }
+
+    PreToolUseOutput::allow()
+}
+
+fn get_key<'a>(args: &'a Value, candidates: &[&'static str]) -> Option<(&'static str, &'a Value)> {
+    for &k in candidates {
+        if let Some(v) = args.get(k) {
+            return Some((k, v));
+        }
+    }
+    None
 }
 
 fn extract_path(args: &Value) -> Option<&str> {
-    args.get("Path")
-        .or_else(|| args.get("TargetFile"))
-        .or_else(|| args.get("path"))
-        .and_then(Value::as_str)
+    get_key(args, &["Path", "path", "TargetFile", "targetFile"]).and_then(|(_, v)| v.as_str())
 }
 
 fn evaluate_write_file(args: &Value) -> PreToolUseOutput {
@@ -108,23 +137,22 @@ fn evaluate_write_file(args: &Value) -> PreToolUseOutput {
         return PreToolUseOutput::allow();
     };
 
-    // Do not try to syntax-check partial append fragments.
-    if args.get("Append").and_then(Value::as_bool).unwrap_or(false) {
+    if get_key(args, &["Append", "append"])
+        .and_then(|(_, v)| v.as_bool())
+        .unwrap_or(false)
+    {
         return PreToolUseOutput::allow();
     }
 
-    let content_key = if args.get("Content").is_some() {
-        "Content"
-    } else if args.get("CodeContent").is_some() {
-        "CodeContent"
-    } else {
+    let Some((content_key, content_val)) =
+        get_key(args, &["Content", "content", "CodeContent", "codeContent"])
+    else {
         return PreToolUseOutput::allow();
     };
-    let Some(content) = args.get(content_key).and_then(Value::as_str) else {
+    let Some(content) = content_val.as_str() else {
         return PreToolUseOutput::allow();
     };
 
-    // Preserve existing CRLF when overwriting an existing CRLF file.
     let mut final_content = content.to_string();
     let mut overwritten = false;
     if path.exists()
@@ -137,7 +165,6 @@ fn evaluate_write_file(args: &Value) -> PreToolUseOutput {
         }
     }
 
-    // Pre-write Tree-sitter syntax verification.
     if let Ok(tree) = parse_source(&final_content, lang, path_str) {
         let errors = find_syntax_errors(&tree, &final_content);
         if !errors.is_empty() {
@@ -167,29 +194,43 @@ fn evaluate_edit_file(args: &Value) -> PreToolUseOutput {
     };
     let eol = detect_eol(&disk_source);
 
-    // Collect (Target, Replacement) pairs from either `Edits` or top-level `Target`/`Replacement`.
-    let is_batch_edits = args.get("Edits").and_then(Value::as_array).is_some();
-    let pairs: Vec<(String, String)> =
-        if let Some(arr) = args.get("Edits").and_then(Value::as_array) {
-            let mut v = Vec::with_capacity(arr.len());
-            for item in arr {
-                let Some(t) = item.get("Target").and_then(Value::as_str) else {
-                    return PreToolUseOutput::allow();
-                };
-                let Some(r) = item.get("Replacement").and_then(Value::as_str) else {
-                    return PreToolUseOutput::allow();
-                };
-                v.push((t.to_string(), r.to_string()));
-            }
-            v
-        } else if let (Some(t), Some(r)) = (
-            args.get("Target").and_then(Value::as_str),
-            args.get("Replacement").and_then(Value::as_str),
-        ) {
-            vec![(t.to_string(), r.to_string())]
-        } else {
+    let edits_field =
+        get_key(args, &["Edits", "edits"]).and_then(|(k, v)| Some((k, v.as_array()?)));
+    let (batch_key, target_key, rep_key, pairs): (
+        Option<&'static str>,
+        &'static str,
+        &'static str,
+        Vec<(String, String)>,
+    ) = if let Some((ek, arr)) = edits_field {
+        let mut v = Vec::with_capacity(arr.len());
+        let mut tk = "Target";
+        let mut rk = "Replacement";
+        for item in arr {
+            let Some((k1, tv)) = get_key(item, &["Target", "target"]) else {
+                return PreToolUseOutput::allow();
+            };
+            let Some((k2, rv)) = get_key(item, &["Replacement", "replacement"]) else {
+                return PreToolUseOutput::allow();
+            };
+            let (Some(t), Some(r)) = (tv.as_str(), rv.as_str()) else {
+                return PreToolUseOutput::allow();
+            };
+            tk = k1;
+            rk = k2;
+            v.push((t.to_string(), r.to_string()));
+        }
+        (Some(ek), tk, rk, v)
+    } else if let (Some((tk, tv)), Some((rk, rv))) = (
+        get_key(args, &["Target", "target"]),
+        get_key(args, &["Replacement", "replacement"]),
+    ) {
+        let (Some(t), Some(r)) = (tv.as_str(), rv.as_str()) else {
             return PreToolUseOutput::allow();
         };
+        (None, tk, rk, vec![(t.to_string(), r.to_string())])
+    } else {
+        return PreToolUseOutput::allow();
+    };
 
     if pairs.is_empty() {
         return PreToolUseOutput::allow();
@@ -211,7 +252,6 @@ fn evaluate_edit_file(args: &Value) -> PreToolUseOutput {
         }
     }
 
-    // Simulate edit_file in memory and run Tree-sitter syntax verification before writing.
     if all_matched
         && let Some(simulated) = simulate_edit_file(&disk_source, &healed_pairs)
         && let (Ok(before_tree), Ok(after_tree)) = (
@@ -228,16 +268,21 @@ fn evaluate_edit_file(args: &Value) -> PreToolUseOutput {
 
     if any_healed {
         let mut overwrite = Map::new();
-        if is_batch_edits {
+        if let Some(ek) = batch_key {
             let edits_val: Vec<Value> = healed_pairs
                 .into_iter()
-                .map(|(t, r)| json!({ "Target": t, "Replacement": r }))
+                .map(|(t, r)| {
+                    let mut m = Map::new();
+                    m.insert(target_key.to_string(), Value::String(t));
+                    m.insert(rep_key.to_string(), Value::String(r));
+                    Value::Object(m)
+                })
                 .collect();
-            overwrite.insert("Edits".into(), Value::Array(edits_val));
+            overwrite.insert(ek.to_string(), Value::Array(edits_val));
         } else {
             let (t, r) = healed_pairs.into_iter().next().unwrap();
-            overwrite.insert("Target".into(), Value::String(t));
-            overwrite.insert("Replacement".into(), Value::String(r));
+            overwrite.insert(target_key.to_string(), Value::String(t));
+            overwrite.insert(rep_key.to_string(), Value::String(r));
         }
         return PreToolUseOutput::allow_with_overwrite(overwrite);
     }
@@ -437,6 +482,7 @@ fn format_syntax_deny(path: &str, errors: &[crate::error::SyntaxErrorInfo]) -> S
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
     use tempfile::TempDir;
 
     #[test]
