@@ -42,12 +42,69 @@ Measured on Windows 10 x64 (`rustc 1.100.1`, `--release` with `opt-level = 3`, t
 | `src/merge.rs` (`patch_file`, 729 lines) | `25,762 B` | `4,254 B` (`3,185 + 1,069`) | `83.5%` |
 | `src/hook.rs` (`evaluate_edit_file`, 1,263 lines) | `42,126 B` | `13,073 B` (`6,781 + 6,292`) | `69.0%` |
 
-## Build
+## Setup
+
+### Let your coding agent set it up
+
+Paste this prompt into Antigravity (or another MCP-capable coding agent):
+
+```text
+Clone https://github.com/williamcachamwri/sympatch and build it with `cargo build --release`.
+Install the compiled `sympatch` binary for my agent setup:
+1. Register the MCP server running `sympatch mcp`.
+2. Add a `PreToolUse` hook running `sympatch hook pre-tool-use` matched only to file edit/write tools (`edit_file|write_file|replace_file_content|multi_replace_file_content|write_to_file`, timeout 10s).
+3. Add short instructions telling the agent to use `sympatch_outline`, `sympatch_read`, and `sympatch_refs` before editing large files, keep native `edit_file`/`write_file` for normal single-agent edits, and use `sympatch_patch`/`sympatch_batch`/`sympatch_undo` for concurrent edits, `ensure_import`, scoped renames, or atomic rollbacks.
+4. Verify with `sympatch --version` and a dry-run test, then report the installed paths.
+```
+
+### Manual setup
+
+Build the binary:
 
 ```bash
 cargo build --release
 cargo test --all-targets
 ```
+
+#### 1. MCP server (`mcp_config.json`)
+
+```json
+{
+  "mcpServers": {
+    "sympatch": {
+      "command": "/path/to/sympatch",
+      "args": ["mcp"]
+    }
+  }
+}
+```
+
+#### 2. `PreToolUse` edit guard hook (`hooks.json`)
+
+Pair `sympatch hook pre-tool-use` with your native file edit tools. Restrict `matcher` to edit/write tools so read-only and shell tools add zero overhead:
+
+```json
+{
+  "sympatch-edit-guard": {
+    "PreToolUse": [
+      {
+        "matcher": "edit_file|write_file|replace_file_content|multi_replace_file_content|write_to_file",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "/path/to/sympatch hook pre-tool-use",
+            "timeout": 10
+          }
+        ]
+      }
+    ]
+  }
+}
+```
+
+The hook reads `{ "toolCall": { "name": "...", "args": { ... } } }` on stdin and writes `{ "decision": "allow" | "deny", "reason"?: "...", "overwrite"?: { ... } }` on stdout. On unrecognized payloads or unsupported extensions it fails open (`allow`).
+
+Telemetry (`sympatch stats`) and the 20-entry undo journal (`sympatch undo`) default to `$PLUGIN_DATA` when set, otherwise `~/.sympatch/`. Override them with `SYMPATCH_STATS_PATH` and `SYMPATCH_HISTORY_DIR` (or disable with `SYMPATCH_DISABLE_STATS=1` / `SYMPATCH_DISABLE_HISTORY=1`).
 
 ## Quick usage
 
@@ -72,19 +129,6 @@ sympatch patch src/lib.rs --op ensure-import --content 'use std::sync::Arc;'
 sympatch undo --list
 sympatch undo --dry-run
 sympatch undo
-```
-
-### MCP server setup
-
-```json
-{
-  "mcpServers": {
-    "sympatch": {
-      "command": "/path/to/sympatch",
-      "args": ["mcp"]
-    }
-  }
-}
 ```
 
 ## Limitations
