@@ -73,6 +73,16 @@ pub enum PatchOp {
     EnsureImport {
         import: String,
     },
+    CreateFile {
+        content: String,
+    },
+    ReplaceLines {
+        start_line: usize,
+        end_line: usize,
+        content: String,
+        #[serde(default)]
+        auto_indent: Option<bool>,
+    },
 }
 
 impl PatchOp {
@@ -93,6 +103,7 @@ impl PatchOp {
             | Self::DeleteSymbol { symbol, .. } => symbol,
             Self::RenameSymbol { symbol, scope, .. } => scope.as_deref().unwrap_or(symbol),
             Self::EnsureImport { import } => import,
+            Self::CreateFile { .. } | Self::ReplaceLines { .. } => "",
         }
     }
 
@@ -126,7 +137,7 @@ impl PatchOp {
                 expected_symbol_hash,
                 ..
             } => expected_symbol_hash.as_deref(),
-            Self::EnsureImport { .. } => None,
+            Self::EnsureImport { .. } | Self::CreateFile { .. } | Self::ReplaceLines { .. } => None,
         }
     }
 }
@@ -147,8 +158,25 @@ pub struct SymbolReadResult {
     pub kind: SymbolKind,
     pub start_line: usize,
     pub end_line: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub symbol_start_line: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub symbol_end_line: Option<usize>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub truncated: bool,
     pub signature: String,
     pub symbol_hash: String,
+    pub source: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LineSliceResult {
+    pub path: String,
+    pub language: Language,
+    pub file_hash: String,
+    pub start_line: usize,
+    pub end_line: usize,
+    pub total_lines: usize,
     pub source: String,
 }
 
@@ -174,6 +202,28 @@ pub fn read_symbol(
     symbol_query: &str,
     include_leading: bool,
 ) -> Result<SymbolReadResult> {
+    read_symbol_slice(
+        source,
+        lang,
+        path_label,
+        symbol_query,
+        include_leading,
+        None,
+        None,
+    )
+}
+
+/// Read a single symbol (or an optional 1-indexed inclusive `start_line..=end_line` slice within it)
+/// while always returning the full symbol's `symbol_hash` for CAS patching.
+pub fn read_symbol_slice(
+    source: &str,
+    lang: Language,
+    path_label: &str,
+    symbol_query: &str,
+    include_leading: bool,
+    slice_start: Option<usize>,
+    slice_end: Option<usize>,
+) -> Result<SymbolReadResult> {
     let outline = index_source(source, lang, path_label)?;
     let sym = resolve_symbol(&outline.symbols, symbol_query)?;
     let start_byte = if include_leading {
@@ -190,7 +240,59 @@ pub fn read_symbol(
     } else {
         start_byte
     };
-    let snippet = source[snippet_start..sym.full_span.end].to_string();
+    let full_snippet = &source[snippet_start..sym.full_span.end];
+    let full_start_line = source[..snippet_start]
+        .bytes()
+        .filter(|&b| b == b'\n')
+        .count()
+        + 1;
+    let snippet_lines: Vec<&str> = full_snippet.lines().collect();
+    let full_end_line = if snippet_lines.is_empty() {
+        full_start_line
+    } else {
+        full_start_line + snippet_lines.len() - 1
+    };
+
+    if slice_start.is_none() && slice_end.is_none() {
+        return Ok(SymbolReadResult {
+            path: path_label.to_string(),
+            language: lang,
+            file_hash: outline.file_hash,
+            qualified_name: sym.qualified_name.clone(),
+            kind: sym.kind,
+            start_line: sym.start_line,
+            end_line: sym.end_line,
+            symbol_start_line: None,
+            symbol_end_line: None,
+            truncated: false,
+            signature: sym.signature.clone(),
+            symbol_hash: sym.symbol_hash.clone(),
+            source: full_snippet.to_string(),
+        });
+    }
+
+    let req_start = slice_start.unwrap_or(full_start_line);
+    let req_end = slice_end.unwrap_or(full_end_line);
+    if req_start == 0 || req_end < req_start {
+        return Err(SympatchError::InvalidOperation {
+            message: format!("invalid line range {req_start}..={req_end}"),
+        });
+    }
+    let eff_start = req_start.max(full_start_line);
+    let eff_end = req_end.min(full_end_line);
+    if eff_start > eff_end || snippet_lines.is_empty() {
+        return Err(SympatchError::InvalidOperation {
+            message: format!(
+                "requested line range {req_start}..={req_end} does not overlap symbol '{}' (L{full_start_line}-L{full_end_line})",
+                sym.qualified_name
+            ),
+        });
+    }
+    let rel_start = eff_start - full_start_line;
+    let rel_end = eff_end - full_start_line;
+    let eol = detect_eol(source);
+    let sliced = snippet_lines[rel_start..=rel_end].join(eol.as_str());
+    let truncated = eff_start > full_start_line || eff_end < full_end_line;
 
     Ok(SymbolReadResult {
         path: path_label.to_string(),
@@ -198,11 +300,61 @@ pub fn read_symbol(
         file_hash: outline.file_hash,
         qualified_name: sym.qualified_name.clone(),
         kind: sym.kind,
-        start_line: sym.start_line,
-        end_line: sym.end_line,
+        start_line: eff_start,
+        end_line: eff_end,
+        symbol_start_line: Some(full_start_line),
+        symbol_end_line: Some(full_end_line),
+        truncated,
         signature: sym.signature.clone(),
         symbol_hash: sym.symbol_hash.clone(),
-        source: snippet,
+        source: sliced,
+    })
+}
+
+/// Read an explicit 1-indexed inclusive line range from `source` with its `file_hash`.
+pub fn read_lines(
+    source: &str,
+    lang: Language,
+    path_label: &str,
+    start_line: usize,
+    end_line: Option<usize>,
+) -> Result<LineSliceResult> {
+    let bom_offset = if source.starts_with(UTF8_BOM) {
+        UTF8_BOM.len()
+    } else {
+        0
+    };
+    let spans = collect_line_spans_from(source, bom_offset);
+    let total_lines = spans.len();
+    if total_lines == 0 {
+        return Ok(LineSliceResult {
+            path: path_label.to_string(),
+            language: lang,
+            file_hash: hash::file_hash(source),
+            start_line: 1,
+            end_line: 0,
+            total_lines: 0,
+            source: String::new(),
+        });
+    }
+    let eff_end = end_line.unwrap_or(total_lines).min(total_lines);
+    if start_line == 0 || start_line > total_lines || eff_end < start_line {
+        return Err(SympatchError::InvalidOperation {
+            message: format!(
+                "invalid line range {start_line}..={eff_end} (file has {total_lines} lines)"
+            ),
+        });
+    }
+    let start_byte = spans[start_line - 1].0;
+    let end_byte = spans[eff_end - 1].1;
+    Ok(LineSliceResult {
+        path: path_label.to_string(),
+        language: lang,
+        file_hash: hash::file_hash(source),
+        start_line,
+        end_line: eff_end,
+        total_lines,
+        source: source[start_byte..end_byte].to_string(),
     })
 }
 
@@ -280,8 +432,34 @@ fn apply_single_op(
     eol: Eol,
     indent_unit: &str,
 ) -> Result<String> {
-    if let PatchOp::EnsureImport { import } = op {
-        return do_ensure_import(source, lang, import, eol);
+    match op {
+        PatchOp::EnsureImport { import } => {
+            return do_ensure_import(source, lang, import, eol);
+        }
+        PatchOp::CreateFile { content } => {
+            if !source.is_empty() {
+                return Err(SympatchError::InvalidOperation {
+                    message: format!("create_file cannot overwrite existing file '{path_label}'"),
+                });
+            }
+            return Ok(content.clone());
+        }
+        PatchOp::ReplaceLines {
+            start_line,
+            end_line,
+            content,
+            auto_indent,
+        } => {
+            return do_replace_lines(
+                source,
+                *start_line,
+                *end_line,
+                content,
+                auto_indent.unwrap_or(false),
+                eol,
+            );
+        }
+        _ => {}
     }
     let outline = index_source(source, lang, path_label)?;
 
@@ -370,7 +548,9 @@ fn apply_single_op(
             scope.as_deref(),
             expected_symbol_hash.as_deref(),
         ),
-        PatchOp::EnsureImport { .. } => unreachable!(),
+        PatchOp::EnsureImport { .. }
+        | PatchOp::CreateFile { .. }
+        | PatchOp::ReplaceLines { .. } => unreachable!(),
     }
 }
 
@@ -1062,6 +1242,76 @@ fn is_identifier_node_kind(kind: &str) -> bool {
             | "constant"
             | "name"
     )
+}
+
+fn do_replace_lines(
+    source: &str,
+    start_line: usize,
+    end_line: usize,
+    content: &str,
+    auto_indent: bool,
+    eol: Eol,
+) -> Result<String> {
+    if start_line == 0 || end_line < start_line {
+        return Err(SympatchError::InvalidOperation {
+            message: format!("invalid line range {start_line}..={end_line}"),
+        });
+    }
+    let bom_offset = if source.starts_with(UTF8_BOM) {
+        UTF8_BOM.len()
+    } else {
+        0
+    };
+    let spans = collect_line_spans_from(source, bom_offset);
+    if spans.is_empty() {
+        return Err(SympatchError::InvalidOperation {
+            message: "cannot replace lines in an empty file; use create_file".into(),
+        });
+    }
+    if end_line > spans.len() {
+        return Err(SympatchError::InvalidOperation {
+            message: format!(
+                "line range {start_line}..={end_line} out of bounds (file has {} lines)",
+                spans.len()
+            ),
+        });
+    }
+
+    let start_byte = spans[start_line - 1].0;
+    let (_, end_no_eol, end_with_eol) = spans[end_line - 1];
+
+    if content.is_empty() {
+        let mut out = String::with_capacity(source.len());
+        out.push_str(&source[..start_byte]);
+        out.push_str(&source[end_with_eol..]);
+        return Ok(out);
+    }
+
+    let had_trailing_eol = end_with_eol > end_no_eol;
+    let mut body = content;
+    if had_trailing_eol {
+        if let Some(stripped) = body.strip_suffix("\r\n") {
+            body = stripped;
+        } else if let Some(stripped) = body.strip_suffix('\n') {
+            body = stripped;
+        }
+    }
+
+    let formatted = if auto_indent {
+        let base_indent = line_indent_at(source, start_byte);
+        normalize_eol(&reindent_block(body, base_indent), eol)
+    } else {
+        normalize_eol(body, eol)
+    };
+
+    let mut out = String::with_capacity(source.len() + formatted.len() + 4);
+    out.push_str(&source[..start_byte]);
+    out.push_str(&formatted);
+    if had_trailing_eol {
+        out.push_str(eol.as_str());
+    }
+    out.push_str(&source[end_with_eol..]);
+    Ok(out)
 }
 
 fn compact_ws(s: &str) -> String {

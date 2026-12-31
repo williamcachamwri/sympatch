@@ -15,12 +15,18 @@ pub const MAX_HISTORY_ENTRIES: usize = 20;
 
 static ENTRY_SEQ: AtomicU64 = AtomicU64::new(0);
 
+fn default_true() -> bool {
+    true
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct UndoFileSnapshot {
     pub path: PathBuf,
     pub before_hash: String,
     pub after_hash: String,
     pub before_content: String,
+    #[serde(default = "default_true")]
+    pub existed_before: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -35,6 +41,8 @@ pub struct UndoFileSummary {
     pub path: String,
     pub before_hash: String,
     pub after_hash: String,
+    #[serde(default = "default_true")]
+    pub existed_before: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -48,6 +56,8 @@ pub struct UndoEntrySummary {
 pub struct UndoFileResult {
     pub path: String,
     pub restored_hash: String,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub deleted: bool,
     pub diff: String,
 }
 
@@ -222,6 +232,7 @@ pub fn list_entries_in(dir: &Path) -> Result<Vec<UndoEntrySummary>> {
                         path: f.path.display().to_string(),
                         before_hash: f.before_hash,
                         after_hash: f.after_hash,
+                        existed_before: f.existed_before,
                     })
                     .collect(),
             });
@@ -259,46 +270,70 @@ pub fn undo_transaction_in(
 
     with_path_locks(&lock_paths, || {
         // Phase 1: Read current disk snapshots & enforce CAS before writing anything.
-        let mut current_snapshots: Vec<String> = Vec::with_capacity(entry.files.len());
+        let mut current_snapshots: Vec<Option<String>> = Vec::with_capacity(entry.files.len());
         let mut results: Vec<UndoFileResult> = Vec::with_capacity(entry.files.len());
 
         for snap in &entry.files {
-            let disk = fs::read_to_string(&snap.path).map_err(|source| SympatchError::Io {
-                path: snap.path.display().to_string(),
-                source,
-            })?;
-            let disk_hash = hash::file_hash(&disk);
-            if !force && disk_hash != snap.after_hash {
-                return Err(SympatchError::StaleFile {
-                    path: snap.path.display().to_string(),
-                    expected_file_hash: snap.after_hash.clone(),
-                    actual_file_hash: disk_hash,
-                    hint:
-                        "file was modified after this transaction; pass force=true to undo anyway"
+            let disk_opt = match fs::read_to_string(&snap.path) {
+                Ok(s) => Some(s),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound && force => None,
+                Err(source) => {
+                    return Err(SympatchError::Io {
+                        path: snap.path.display().to_string(),
+                        source,
+                    });
+                }
+            };
+            if let Some(ref disk) = disk_opt {
+                let disk_hash = hash::file_hash(disk);
+                if !force && disk_hash != snap.after_hash {
+                    return Err(SympatchError::StaleFile {
+                        path: snap.path.display().to_string(),
+                        expected_file_hash: snap.after_hash.clone(),
+                        actual_file_hash: disk_hash,
+                        hint: "file was modified after this transaction; pass force=true to undo anyway"
                             .into(),
-                });
+                    });
+                }
             }
             let diff = make_unified_diff(
-                &disk,
-                &snap.before_content,
+                disk_opt.as_deref().unwrap_or(""),
+                if snap.existed_before {
+                    &snap.before_content
+                } else {
+                    ""
+                },
                 &snap.path.display().to_string(),
             );
             results.push(UndoFileResult {
                 path: snap.path.display().to_string(),
                 restored_hash: snap.before_hash.clone(),
+                deleted: !snap.existed_before,
                 diff,
             });
-            current_snapshots.push(disk);
+            current_snapshots.push(disk_opt);
         }
 
-        // Phase 2: Restore atomically with rollback on mid-commit I/O error.
+        // Phase 2: Restore (or delete newly created files) atomically with rollback on I/O error.
         if !dry_run {
             let mut restored_indices: Vec<usize> = Vec::new();
             for (idx, snap) in entry.files.iter().enumerate() {
-                if let Err(err) = atomic_write_file(&snap.path, &snap.before_content) {
+                let step_res: Result<()> = if snap.existed_before {
+                    atomic_write_file(&snap.path, &snap.before_content)
+                } else if snap.path.exists() {
+                    fs::remove_file(&snap.path).map_err(|source| SympatchError::Io {
+                        path: snap.path.display().to_string(),
+                        source,
+                    })
+                } else {
+                    Ok(())
+                };
+
+                if let Err(err) = step_res {
                     for &prev in restored_indices.iter().rev() {
-                        let _ =
-                            atomic_write_file(&entry.files[prev].path, &current_snapshots[prev]);
+                        if let Some(ref prev_disk) = current_snapshots[prev] {
+                            let _ = atomic_write_file(&entry.files[prev].path, prev_disk);
+                        }
                     }
                     return Err(err);
                 }
@@ -378,6 +413,7 @@ mod tests {
                 before_hash: hash::file_hash(orig),
                 after_hash: hash::file_hash(edited),
                 before_content: orig.into(),
+                existed_before: true,
             }],
         )
         .unwrap();

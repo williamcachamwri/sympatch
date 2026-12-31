@@ -12,9 +12,13 @@ use serde::{Deserialize, Serialize};
 use crate::error::{Result, SymbolConflictDetails, SympatchError};
 use crate::hash;
 use crate::history::{self, UndoFileSnapshot};
-use crate::lang::{Language, Outline, index_source, resolve_symbol};
+use crate::lang::{
+    Language, Outline, Symbol, SymbolKind, index_source, is_jsonc_path, is_yaml_template,
+    resolve_symbol,
+};
 use crate::patch::{
-    PatchOp, PatchOptions, PatchOutcome, SymbolReadResult, apply_ops_in_memory, read_symbol,
+    LineSliceResult, PatchOp, PatchOptions, PatchOutcome, SymbolReadResult, apply_ops_in_memory,
+    read_lines, read_symbol, read_symbol_slice,
 };
 
 static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -24,13 +28,22 @@ fn process_lock_table() -> &'static Mutex<HashMap<PathBuf, Arc<Mutex<()>>>> {
     TABLE.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
+pub(crate) fn absolutize_path(path: &Path) -> PathBuf {
+    if let Ok(canon) = fs::canonicalize(path) {
+        return canon;
+    }
+    if path.is_absolute() {
+        return path.to_path_buf();
+    }
+    std::env::current_dir()
+        .map(|cwd| cwd.join(path))
+        .unwrap_or_else(|_| path.to_path_buf())
+}
+
 /// Acquire deterministic in-process + OS-level exclusive advisory locks for `paths`,
 /// sorted by canonical path so concurrent multi-file batches cannot deadlock.
 pub(crate) fn with_path_locks<T>(paths: &[PathBuf], f: impl FnOnce() -> Result<T>) -> Result<T> {
-    let mut canonical: Vec<PathBuf> = paths
-        .iter()
-        .map(|p| fs::canonicalize(p).unwrap_or_else(|_| p.clone()))
-        .collect();
+    let mut canonical: Vec<PathBuf> = paths.iter().map(|p| absolutize_path(p)).collect();
     canonical.sort();
     canonical.dedup();
 
@@ -96,6 +109,12 @@ pub(crate) fn with_path_locks<T>(paths: &[PathBuf], f: impl FnOnce() -> Result<T
 /// preserving existing file permissions, syncing to disk, closing the handle, and renaming.
 pub(crate) fn atomic_write_file(target: &Path, content: &str) -> Result<()> {
     let parent = target.parent().unwrap_or_else(|| Path::new("."));
+    if !parent.as_os_str().is_empty() && !parent.exists() {
+        fs::create_dir_all(parent).map_err(|source| SympatchError::Io {
+            path: parent.display().to_string(),
+            source,
+        })?;
+    }
     let existing_perms = fs::metadata(target).ok().map(|m| m.permissions());
     let pid = std::process::id();
     let seq = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
@@ -159,6 +178,56 @@ fn detect_language(path: &Path) -> Result<Language> {
     })
 }
 
+#[derive(Debug, Clone, Default)]
+pub struct OutlineFilter {
+    pub query: Option<String>,
+    pub kind: Option<SymbolKind>,
+    pub max_depth: Option<usize>,
+}
+
+/// Compute symbol nesting depth (`0` = top-level, `1` = direct member, etc.) from its qualified path.
+pub fn symbol_depth(sym: &Symbol, lang: Language) -> usize {
+    let sep = lang.separator();
+    if sym.qualified_name.is_empty() {
+        return 0;
+    }
+    sym.qualified_name.matches(sep).count()
+}
+
+/// Filter outline symbols by optional case-insensitive substring `query`, `kind`, and `max_depth`.
+pub fn filter_outline_symbols<'a>(outline: &'a Outline, filter: &OutlineFilter) -> Vec<&'a Symbol> {
+    let q_lower = filter
+        .query
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| s.to_ascii_lowercase());
+
+    outline
+        .symbols
+        .iter()
+        .filter(|s| {
+            if let Some(k) = filter.kind
+                && s.kind != k
+            {
+                return false;
+            }
+            if let Some(max_d) = filter.max_depth
+                && symbol_depth(s, outline.language) > max_d
+            {
+                return false;
+            }
+            if let Some(ref q) = q_lower
+                && !s.qualified_name.to_ascii_lowercase().contains(q)
+                && !s.signature.to_ascii_lowercase().contains(q)
+            {
+                return false;
+            }
+            true
+        })
+        .collect()
+}
+
 /// Produce a compact structural symbol outline for a file on disk.
 pub fn outline_file(path: &Path) -> Result<Outline> {
     let lang = detect_language(path)?;
@@ -180,6 +249,44 @@ pub fn read_symbol_from_file(
         &path.display().to_string(),
         symbol_query,
         include_leading,
+    )
+}
+
+/// Read a symbol (or an optional 1-indexed inclusive line sub-range within it) from disk.
+pub fn read_symbol_slice_from_file(
+    path: &Path,
+    symbol_query: &str,
+    include_leading: bool,
+    start_line: Option<usize>,
+    end_line: Option<usize>,
+) -> Result<SymbolReadResult> {
+    let lang = detect_language(path)?;
+    let source = read_text_file(path)?;
+    read_symbol_slice(
+        &source,
+        lang,
+        &path.display().to_string(),
+        symbol_query,
+        include_leading,
+        start_line,
+        end_line,
+    )
+}
+
+/// Read an explicit 1-indexed inclusive line range from a file on disk with `file_hash`.
+pub fn read_lines_from_file(
+    path: &Path,
+    start_line: usize,
+    end_line: Option<usize>,
+) -> Result<LineSliceResult> {
+    let lang = detect_language(path)?;
+    let source = read_text_file(path)?;
+    read_lines(
+        &source,
+        lang,
+        &path.display().to_string(),
+        start_line,
+        end_line,
     )
 }
 
@@ -205,6 +312,8 @@ pub struct FilePatchResult {
     pub after_file_hash: String,
     pub ops_applied: usize,
     pub changed: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub created: bool,
     pub dry_run: bool,
     pub merged_concurrently: bool,
     pub syntax_valid: bool,
@@ -235,6 +344,7 @@ pub struct BatchPatchResult {
 struct PlannedFileWrite {
     path: PathBuf,
     original_source: String,
+    existed_before: bool,
     outcome: PatchOutcome,
     merged_concurrently: bool,
     dry_run: bool,
@@ -247,13 +357,15 @@ pub fn patch_file(req: &FilePatchRequest) -> Result<FilePatchResult> {
     with_path_locks(&paths, || {
         let planned = plan_file_patch(req, req.dry_run, req.allow_syntax_errors)?;
         let mut undo_id = None;
-        if !planned.dry_run && planned.outcome.changed {
+        let needs_write = planned.outcome.changed || !planned.existed_before;
+        if !planned.dry_run && needs_write {
             atomic_write_file(&planned.path, &planned.outcome.patched_source)?;
             undo_id = history::record_transaction(vec![UndoFileSnapshot {
-                path: planned.path.clone(),
+                path: absolutize_path(&planned.path),
                 before_hash: planned.outcome.before_file_hash.clone(),
                 after_hash: planned.outcome.after_file_hash.clone(),
                 before_content: planned.original_source.clone(),
+                existed_before: planned.existed_before,
             }]);
         }
         Ok(to_file_result(planned, undo_id))
@@ -264,7 +376,7 @@ pub fn patch_file(req: &FilePatchRequest) -> Result<FilePatchResult> {
 ///
 /// Locks all files in deterministic canonical path order (deadlock-free), validates every
 /// merge check and Tree-sitter syntax tree in memory before touching disk, and rolls back
-/// all written files if any I/O failure occurs during commit.
+/// all written (or newly created) files if any I/O failure occurs during commit.
 pub fn patch_batch(req: &BatchPatchRequest) -> Result<BatchPatchResult> {
     if req.files.is_empty() {
         return Err(SympatchError::InvalidOperation {
@@ -276,8 +388,8 @@ pub fn patch_batch(req: &BatchPatchRequest) -> Result<BatchPatchResult> {
     let mut seen_canon: HashSet<PathBuf> = HashSet::new();
     let mut lock_targets: Vec<PathBuf> = Vec::with_capacity(req.files.len());
     for f in &req.files {
-        let canon = fs::canonicalize(&f.path).unwrap_or_else(|_| f.path.clone());
-        if !seen_canon.insert(canon.clone()) {
+        let canon = absolutize_path(&f.path);
+        if !seen_canon.insert(canon) {
             return Err(SympatchError::InvalidOperation {
                 message: format!(
                     "duplicate file '{}' in batch; combine operations for the same file into one entry",
@@ -304,12 +416,17 @@ pub fn patch_batch(req: &BatchPatchRequest) -> Result<BatchPatchResult> {
         // Phase 2: Commit atomically with rollback on mid-batch I/O error.
         let mut written_indices: Vec<usize> = Vec::new();
         for (idx, plan) in plans.iter().enumerate() {
-            if !plan.dry_run && plan.outcome.changed {
+            let needs_write = plan.outcome.changed || !plan.existed_before;
+            if !plan.dry_run && needs_write {
                 if let Err(err) = atomic_write_file(&plan.path, &plan.outcome.patched_source) {
-                    // Roll back every previously written file from original snapshot.
+                    // Roll back every previously written or newly created file.
                     for &prev_idx in written_indices.iter().rev() {
                         let prev = &plans[prev_idx];
-                        let _ = atomic_write_file(&prev.path, &prev.original_source);
+                        if prev.existed_before {
+                            let _ = atomic_write_file(&prev.path, &prev.original_source);
+                        } else {
+                            let _ = fs::remove_file(&prev.path);
+                        }
                     }
                     return Err(err);
                 }
@@ -321,10 +438,11 @@ pub fn patch_batch(req: &BatchPatchRequest) -> Result<BatchPatchResult> {
         for &idx in &written_indices {
             let plan = &plans[idx];
             undo_snapshots.push(UndoFileSnapshot {
-                path: plan.path.clone(),
+                path: absolutize_path(&plan.path),
                 before_hash: plan.outcome.before_file_hash.clone(),
                 after_hash: plan.outcome.after_file_hash.clone(),
                 before_content: plan.original_source.clone(),
+                existed_before: plan.existed_before,
             });
         }
         let undo_id = history::record_transaction(undo_snapshots);
@@ -333,7 +451,7 @@ pub fn patch_batch(req: &BatchPatchRequest) -> Result<BatchPatchResult> {
         let mut files_merged_concurrently = 0usize;
         let mut results = Vec::with_capacity(plans.len());
         for plan in plans {
-            if plan.outcome.changed && !plan.dry_run {
+            if (plan.outcome.changed || !plan.existed_before) && !plan.dry_run {
                 files_modified += 1;
             }
             if plan.merged_concurrently {
@@ -359,7 +477,8 @@ fn to_file_result(plan: PlannedFileWrite, undo_id: Option<String>) -> FilePatchR
         before_file_hash: plan.outcome.before_file_hash,
         after_file_hash: plan.outcome.after_file_hash,
         ops_applied: plan.outcome.ops_applied,
-        changed: plan.outcome.changed,
+        changed: plan.outcome.changed || !plan.existed_before,
+        created: !plan.existed_before,
         dry_run: plan.dry_run,
         merged_concurrently: plan.merged_concurrently,
         syntax_valid: plan.outcome.syntax_valid,
@@ -381,6 +500,49 @@ fn plan_file_patch(
 
     let lang = detect_language(&req.path)?;
     let path_label = req.path.display().to_string();
+
+    let starts_with_create = matches!(req.ops.first(), Some(PatchOp::CreateFile { .. }));
+    if req
+        .ops
+        .iter()
+        .skip(1)
+        .any(|op| matches!(op, PatchOp::CreateFile { .. }))
+    {
+        return Err(SympatchError::InvalidOperation {
+            message: format!("create_file must be the first operation for '{path_label}'"),
+        });
+    }
+
+    if starts_with_create {
+        if req.path.exists() {
+            return Err(SympatchError::InvalidOperation {
+                message: format!(
+                    "create_file refused because '{}' already exists on disk",
+                    req.path.display()
+                ),
+            });
+        }
+        let skip_syntax_guard = (lang == Language::Json && is_jsonc_path(&path_label))
+            || matches!(req.ops.first(), Some(PatchOp::CreateFile { content }) if lang == Language::Yaml && is_yaml_template(content));
+        let outcome = apply_ops_in_memory(
+            "",
+            lang,
+            &path_label,
+            &req.ops,
+            &PatchOptions {
+                allow_syntax_errors: allow_syntax_errors || skip_syntax_guard,
+            },
+        )?;
+        return Ok(PlannedFileWrite {
+            path: req.path.clone(),
+            original_source: String::new(),
+            existed_before: false,
+            outcome,
+            merged_concurrently: false,
+            dry_run,
+        });
+    }
+
     let disk_source = read_text_file(&req.path)?;
     let disk_file_hash = hash::file_hash(&disk_source);
 
@@ -397,6 +559,20 @@ fn plan_file_patch(
     for op in &req.ops {
         // Commutative idempotent ops (such as `ensure_import`) auto-merge safely across concurrent drift.
         if op.is_commutative() {
+            continue;
+        }
+
+        // Line-based edits cannot safely auto-merge when another agent changed the file,
+        // because line numbers may have shifted.
+        if matches!(op, PatchOp::ReplaceLines { .. }) {
+            if file_drifted {
+                return Err(SympatchError::StaleFile {
+                    path: path_label,
+                    expected_file_hash: req.base_file_hash.clone().unwrap_or_default(),
+                    actual_file_hash: disk_file_hash,
+                    hint: "replace_lines cannot auto-merge across concurrent edits because line numbers may have shifted; re-read and retry".into(),
+                });
+            }
             continue;
         }
 
@@ -477,6 +653,7 @@ fn plan_file_patch(
     Ok(PlannedFileWrite {
         path: req.path.clone(),
         original_source: disk_source,
+        existed_before: true,
         outcome,
         merged_concurrently: file_drifted,
         dry_run,
@@ -544,6 +721,18 @@ fn clear_op_hash(op: &PatchOp) -> PatchOp {
             expected_symbol_hash: None,
         },
         PatchOp::EnsureImport { import } => PatchOp::EnsureImport { import },
+        PatchOp::CreateFile { content } => PatchOp::CreateFile { content },
+        PatchOp::ReplaceLines {
+            start_line,
+            end_line,
+            content,
+            auto_indent,
+        } => PatchOp::ReplaceLines {
+            start_line,
+            end_line,
+            content,
+            auto_indent,
+        },
     }
 }
 

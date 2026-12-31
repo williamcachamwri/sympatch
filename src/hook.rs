@@ -5,6 +5,8 @@ use std::path::Path;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
+use crate::hash;
+use crate::history::{self, UndoFileSnapshot};
 use crate::indent::{
     Eol, UTF8_BOM, detect_eol, line_start_offset, normalize_eol, reindent_block, strip_utf8_bom,
 };
@@ -91,10 +93,17 @@ pub fn run_pre_tool_use_stdio() -> io::Result<()> {
         .ok()
         .and_then(|i| i.tool_call);
 
-    let (output, metrics) = match &parsed_tool {
-        Some(tc) => evaluate_tool_call_with_metrics(tc),
-        None => (PreToolUseOutput::allow(), HookMetrics::default()),
+    let (output, metrics, undo_snapshot) = match &parsed_tool {
+        Some(tc) => evaluate_tool_call_full(tc),
+        None => (PreToolUseOutput::allow(), HookMetrics::default(), None),
     };
+
+    // Record CAS-protected undo snapshot for native edit_file / write_file calls allowed to run.
+    if output.decision == "allow"
+        && let Some(snap) = undo_snapshot
+    {
+        let _ = history::record_transaction(vec![snap]);
+    }
 
     let should_record = metrics.syntax_blocked
         || metrics.healed_eol > 0
@@ -166,6 +175,13 @@ fn is_guarded_file_tool(tool_call: &HookToolCall) -> bool {
 pub fn evaluate_tool_call_with_metrics(
     tool_call: &HookToolCall,
 ) -> (PreToolUseOutput, HookMetrics) {
+    let (out, metrics, _) = evaluate_tool_call_full(tool_call);
+    (out, metrics)
+}
+
+pub fn evaluate_tool_call_full(
+    tool_call: &HookToolCall,
+) -> (PreToolUseOutput, HookMetrics, Option<UndoFileSnapshot>) {
     let name = tool_call.name.to_ascii_lowercase();
     if name.contains("run_command")
         || name.contains("read_file")
@@ -173,7 +189,7 @@ pub fn evaluate_tool_call_with_metrics(
         || name.contains("mcp")
         || name.starts_with("sympatch")
     {
-        return (PreToolUseOutput::allow(), HookMetrics::default());
+        return (PreToolUseOutput::allow(), HookMetrics::default(), None);
     }
 
     let args = &tool_call.args;
@@ -193,10 +209,10 @@ pub fn evaluate_tool_call_with_metrics(
     }
 
     if has_write_args || matches!(name.as_str(), "write_file" | "write_to_file") {
-        return evaluate_write_file(args);
+        return evaluate_write_file(&name, args);
     }
 
-    (PreToolUseOutput::allow(), HookMetrics::default())
+    (PreToolUseOutput::allow(), HookMetrics::default(), None)
 }
 
 fn get_key<'a>(args: &'a Value, candidates: &[&'static str]) -> Option<(&'static str, &'a Value)> {
@@ -230,40 +246,45 @@ pub fn is_too_large_or_minified(source: &str) -> bool {
     bytes.len() - line_start > MAX_SINGLE_LINE_BYTES
 }
 
-fn evaluate_write_file(args: &Value) -> (PreToolUseOutput, HookMetrics) {
+fn evaluate_write_file(
+    tool_name: &str,
+    args: &Value,
+) -> (PreToolUseOutput, HookMetrics, Option<UndoFileSnapshot>) {
     let mut metrics = HookMetrics::default();
     let Some(path_str) = extract_path(args) else {
-        return (PreToolUseOutput::allow(), metrics);
+        return (PreToolUseOutput::allow(), metrics, None);
     };
     let path = Path::new(path_str);
     let Some(lang) = Language::from_path(path) else {
-        return (PreToolUseOutput::allow(), metrics);
+        return (PreToolUseOutput::allow(), metrics, None);
     };
 
     if get_key(args, &["Append", "append"])
         .and_then(|(_, v)| v.as_bool())
         .unwrap_or(false)
     {
-        return (PreToolUseOutput::allow(), metrics);
+        return (PreToolUseOutput::allow(), metrics, None);
     }
 
     let Some((content_key, content_val)) =
         get_key(args, &["Content", "content", "CodeContent", "codeContent"])
     else {
-        return (PreToolUseOutput::allow(), metrics);
+        return (PreToolUseOutput::allow(), metrics, None);
     };
     let Some(content) = content_val.as_str() else {
-        return (PreToolUseOutput::allow(), metrics);
+        return (PreToolUseOutput::allow(), metrics, None);
     };
 
     if is_too_large_or_minified(content) {
         metrics.skipped_large = true;
-        return (PreToolUseOutput::allow(), metrics);
+        return (PreToolUseOutput::allow(), metrics, None);
     }
 
     let mut final_content = content.to_string();
     let mut overwritten = false;
-    if path.exists()
+    let existed_before = path.exists();
+    let mut existing_content: Option<String> = None;
+    if existed_before
         && fs::metadata(path).is_ok_and(|m| m.len() <= MAX_HOOK_FILE_BYTES)
         && let Ok(existing) = fs::read_to_string(path)
     {
@@ -278,6 +299,7 @@ fn evaluate_write_file(args: &Value) -> (PreToolUseOutput, HookMetrics) {
             final_content = format!("{UTF8_BOM}{final_content}");
             overwritten = true;
         }
+        existing_content = Some(existing);
     }
 
     // Do not falsely reject JSONC comments (`tsconfig.json`, `plugin.json`) or Helm/Jinja YAML templates.
@@ -291,40 +313,74 @@ fn evaluate_write_file(args: &Value) -> (PreToolUseOutput, HookMetrics) {
         return (
             PreToolUseOutput::deny(format_syntax_deny(path_str, &errors)),
             metrics,
+            None,
         );
     }
+
+    // Build CAS undo snapshot for valid native writes (overwrites or brand-new file creations).
+    let allow_overwrite_flag = get_key(args, &["Overwrite", "overwrite"])
+        .and_then(|(_, v)| v.as_bool())
+        .unwrap_or(tool_name != "write_file");
+    let undo_snapshot = if existed_before {
+        if allow_overwrite_flag
+            && let Some(prev) = existing_content
+            && prev != final_content
+        {
+            Some(UndoFileSnapshot {
+                path: crate::merge::absolutize_path(path),
+                before_hash: hash::file_hash(&prev),
+                after_hash: hash::file_hash(&final_content),
+                before_content: prev,
+                existed_before: true,
+            })
+        } else {
+            None
+        }
+    } else {
+        Some(UndoFileSnapshot {
+            path: crate::merge::absolutize_path(path),
+            before_hash: hash::file_hash(""),
+            after_hash: hash::file_hash(&final_content),
+            before_content: String::new(),
+            existed_before: false,
+        })
+    };
 
     if overwritten {
         let mut map = Map::new();
         map.insert(content_key.to_string(), Value::String(final_content));
-        return (PreToolUseOutput::allow_with_overwrite(map), metrics);
+        return (
+            PreToolUseOutput::allow_with_overwrite(map),
+            metrics,
+            undo_snapshot,
+        );
     }
 
-    (PreToolUseOutput::allow(), metrics)
+    (PreToolUseOutput::allow(), metrics, undo_snapshot)
 }
 
-fn evaluate_edit_file(args: &Value) -> (PreToolUseOutput, HookMetrics) {
+fn evaluate_edit_file(args: &Value) -> (PreToolUseOutput, HookMetrics, Option<UndoFileSnapshot>) {
     let mut metrics = HookMetrics::default();
     let Some(path_str) = extract_path(args) else {
-        return (PreToolUseOutput::allow(), metrics);
+        return (PreToolUseOutput::allow(), metrics, None);
     };
     let path = Path::new(path_str);
     let Some(lang) = Language::from_path(path) else {
-        return (PreToolUseOutput::allow(), metrics);
+        return (PreToolUseOutput::allow(), metrics, None);
     };
 
     // Fast metadata size guard before reading file into memory.
     if fs::metadata(path).is_ok_and(|m| m.len() > MAX_HOOK_FILE_BYTES) {
         metrics.skipped_large = true;
-        return (PreToolUseOutput::allow(), metrics);
+        return (PreToolUseOutput::allow(), metrics, None);
     }
 
     let Ok(disk_source) = fs::read_to_string(path) else {
-        return (PreToolUseOutput::allow(), metrics);
+        return (PreToolUseOutput::allow(), metrics, None);
     };
     if is_too_large_or_minified(&disk_source) {
         metrics.skipped_large = true;
-        return (PreToolUseOutput::allow(), metrics);
+        return (PreToolUseOutput::allow(), metrics, None);
     }
     let eol = detect_eol(&disk_source);
 
@@ -342,13 +398,13 @@ fn evaluate_edit_file(args: &Value) -> (PreToolUseOutput, HookMetrics) {
             let mut v = Vec::with_capacity(arr.len());
             for item in arr {
                 let Some((k1, tv)) = get_key(item, &["Target", "target"]) else {
-                    return (PreToolUseOutput::allow(), metrics);
+                    return (PreToolUseOutput::allow(), metrics, None);
                 };
                 let Some((k2, rv)) = get_key(item, &["Replacement", "replacement"]) else {
-                    return (PreToolUseOutput::allow(), metrics);
+                    return (PreToolUseOutput::allow(), metrics, None);
                 };
                 let (Some(t), Some(r)) = (tv.as_str(), rv.as_str()) else {
-                    return (PreToolUseOutput::allow(), metrics);
+                    return (PreToolUseOutput::allow(), metrics, None);
                 };
                 v.push(EditItem {
                     target_key: k1,
@@ -363,7 +419,7 @@ fn evaluate_edit_file(args: &Value) -> (PreToolUseOutput, HookMetrics) {
             get_key(args, &["Replacement", "replacement"]),
         ) {
             let (Some(t), Some(r)) = (tv.as_str(), rv.as_str()) else {
-                return (PreToolUseOutput::allow(), metrics);
+                return (PreToolUseOutput::allow(), metrics, None);
             };
             (
                 None,
@@ -375,14 +431,14 @@ fn evaluate_edit_file(args: &Value) -> (PreToolUseOutput, HookMetrics) {
                 }],
             )
         } else {
-            return (PreToolUseOutput::allow(), metrics);
+            return (PreToolUseOutput::allow(), metrics, None);
         };
 
     if items.is_empty() {
-        return (PreToolUseOutput::allow(), metrics);
+        return (PreToolUseOutput::allow(), metrics, None);
     }
 
-    // Reuse parsed line spans and tokens across all edits in a multi-edit call.
+    // Reuse parsed line spans and tokens across all edits in a single `edit_file` call.
     let mut cache = DiskEditCache::new(&disk_source);
     let mut healed_pairs: Vec<(String, String)> = Vec::with_capacity(items.len());
     let mut any_healed = false;
@@ -416,10 +472,10 @@ fn evaluate_edit_file(args: &Value) -> (PreToolUseOutput, HookMetrics) {
 
     // If any edit in a multi-edit batch failed to match or overlapped, do not emit partial overwrites.
     if !all_matched {
-        return (PreToolUseOutput::allow(), HookMetrics::default());
+        return (PreToolUseOutput::allow(), HookMetrics::default(), None);
     }
     let Some(simulated) = simulate_edit_file(&disk_source, &healed_pairs) else {
-        return (PreToolUseOutput::allow(), HookMetrics::default());
+        return (PreToolUseOutput::allow(), HookMetrics::default(), None);
     };
 
     // Lazy baseline parse: only parse `disk_source` when `simulated` actually has syntax errors.
@@ -435,9 +491,22 @@ fn evaluate_edit_file(args: &Value) -> (PreToolUseOutput, HookMetrics) {
             return (
                 PreToolUseOutput::deny(format_syntax_deny(path_str, &after_errors)),
                 metrics,
+                None,
             );
         }
     }
+
+    let undo_snapshot = if simulated != disk_source {
+        Some(UndoFileSnapshot {
+            path: crate::merge::absolutize_path(path),
+            before_hash: hash::file_hash(&disk_source),
+            after_hash: hash::file_hash(&simulated),
+            before_content: disk_source,
+            existed_before: true,
+        })
+    } else {
+        None
+    };
 
     if any_healed {
         let mut overwrite = Map::new();
@@ -458,10 +527,14 @@ fn evaluate_edit_file(args: &Value) -> (PreToolUseOutput, HookMetrics) {
             overwrite.insert(items[0].target_key.to_string(), Value::String(t));
             overwrite.insert(items[0].rep_key.to_string(), Value::String(r));
         }
-        return (PreToolUseOutput::allow_with_overwrite(overwrite), metrics);
+        return (
+            PreToolUseOutput::allow_with_overwrite(overwrite),
+            metrics,
+            undo_snapshot,
+        );
     }
 
-    (PreToolUseOutput::allow(), metrics)
+    (PreToolUseOutput::allow(), metrics, undo_snapshot)
 }
 
 /// Lazily caches disk line spans and token spans across all edits in a single `edit_file` call.
