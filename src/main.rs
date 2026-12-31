@@ -7,10 +7,13 @@ use std::process::ExitCode;
 use clap::{Parser, Subcommand, ValueEnum};
 use serde_json::json;
 
+use sympatch::diff;
 use sympatch::error::{Result, SympatchError};
 use sympatch::history;
 use sympatch::hook;
-use sympatch::lang::SymbolKind;
+use sympatch::impact;
+use sympatch::lang::{Language, SymbolKind};
+use sympatch::lsp;
 use sympatch::mcp;
 use sympatch::merge::{
     BatchPatchRequest, FilePatchRequest, OutlineFilter, filter_outline_symbols, outline_file,
@@ -90,6 +93,8 @@ enum Command {
         #[arg(long)]
         expected_symbol_hash: Option<String>,
         #[arg(long)]
+        idempotency_key: Option<String>,
+        #[arg(long)]
         dry_run: bool,
         #[arg(long)]
         allow_syntax_errors: bool,
@@ -133,12 +138,34 @@ enum Command {
         #[arg(long)]
         json: bool,
     },
+    /// Redo a previously undone transaction with CAS verification (or list redo history).
+    Redo {
+        #[arg(long)]
+        list: bool,
+        #[arg(long)]
+        id: Option<String>,
+        #[arg(long)]
+        force: bool,
+        #[arg(long)]
+        dry_run: bool,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Inspect and safely recover incomplete/crashed WAL transactions.
+    Recover {
+        #[arg(long)]
+        dry_run: bool,
+        #[arg(long)]
+        json: bool,
+    },
     /// Find exact AST identifier references across a file or directory (skipping comments & strings).
     Refs {
         path: PathBuf,
         identifier: String,
         #[arg(long)]
         max_results: Option<usize>,
+        #[arg(long, default_value_t = 0)]
+        offset: usize,
         #[arg(long)]
         no_gitignore: bool,
         #[arg(long)]
@@ -160,6 +187,39 @@ enum Command {
         #[arg(long)]
         json: bool,
     },
+    /// Compute structural AST symbol, import, and differential syntax diagnostic diff between two files.
+    Diff {
+        before: PathBuf,
+        after: PathBuf,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Analyze structural reverse dependencies (definitions, callers, affected test files).
+    Impact {
+        root: PathBuf,
+        identifier: String,
+        #[arg(long)]
+        max_hits: Option<usize>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Pack a budget-bounded dependency-aware context bundle for a target symbol.
+    Context {
+        root: PathBuf,
+        file: PathBuf,
+        symbol: String,
+        #[arg(long)]
+        max_bytes: Option<usize>,
+        #[arg(long)]
+        max_estimated_tokens: Option<usize>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Check which optional external Language Server binaries are available on PATH.
+    LspCheck {
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -172,12 +232,14 @@ enum HookEvent {
 enum OpKind {
     ReplaceSymbol,
     ReplaceBody,
+    ReplaceSignature,
     InsertBefore,
     InsertAfter,
     InsertInside,
     DeleteSymbol,
     RenameSymbol,
     EnsureImport,
+    RemoveImport,
     CreateFile,
     ReplaceLines,
 }
@@ -198,8 +260,14 @@ fn main() -> ExitCode {
             | Command::Apply { json: true, .. }
             | Command::Stats { json: true, .. }
             | Command::Undo { json: true, .. }
+            | Command::Redo { json: true, .. }
+            | Command::Recover { json: true, .. }
             | Command::Refs { json: true, .. }
             | Command::RenameProject { json: true, .. }
+            | Command::Diff { json: true, .. }
+            | Command::Impact { json: true, .. }
+            | Command::Context { json: true, .. }
+            | Command::LspCheck { json: true, .. }
     );
 
     match run(cli) {
@@ -393,6 +461,7 @@ fn run(cli: Cli) -> Result<()> {
             auto_indent,
             base_file_hash,
             expected_symbol_hash,
+            idempotency_key,
             dry_run,
             allow_syntax_errors,
             json: as_json,
@@ -430,6 +499,7 @@ fn run(cli: Cli) -> Result<()> {
                 base_symbol_hashes: BTreeMap::new(),
                 dry_run,
                 allow_syntax_errors,
+                idempotency_key,
             });
             match &res {
                 Ok(r) => stats::record(|st| {
@@ -682,26 +752,93 @@ fn run(cli: Cli) -> Result<()> {
             }
             Ok(())
         }
-        Command::Refs {
-            path,
-            identifier,
-            max_results,
-            no_gitignore,
+        Command::Redo {
+            list,
+            id,
+            force,
+            dry_run,
             json: as_json,
         } => {
-            let report =
-                refs::find_references_with_options(&path, &identifier, max_results, !no_gitignore)?;
+            if list {
+                let entries = history::list_redo_entries()?;
+                if as_json {
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&json!({ "entries": entries })).unwrap()
+                    );
+                } else if entries.is_empty() {
+                    println!("No redo history entries.");
+                } else {
+                    for e in entries {
+                        println!("{} ({} file(s))", e.id, e.files.len());
+                    }
+                }
+            } else {
+                let res = history::redo_transaction(id.as_deref(), force, dry_run)?;
+                if as_json {
+                    println!("{}", serde_json::to_string_pretty(&res).unwrap());
+                } else {
+                    for f in &res.results {
+                        if !f.diff.is_empty() {
+                            print!("{}", f.diff);
+                        }
+                    }
+                    eprintln!(
+                        "sympatch redo: entry={} restored={} dry_run={}",
+                        res.entry_id, res.files_restored, res.dry_run
+                    );
+                }
+            }
+            Ok(())
+        }
+        Command::Recover {
+            dry_run,
+            json: as_json,
+        } => {
+            let report = history::recover_incomplete_transactions(dry_run)?;
             if as_json {
                 println!("{}", serde_json::to_string_pretty(&report).unwrap());
             } else {
                 println!(
-                    "sympatch refs '{}' in {} ({} hits across {}/{} parsed/scanned files{})",
+                    "sympatch recover (dry_run={}): checked={}, recovered={}, manual={}, corrupted={}",
+                    report.dry_run,
+                    report.wal_entries_checked,
+                    report.recovered.len(),
+                    report.manual_intervention_required.len(),
+                    report.corrupted_entries.len()
+                );
+            }
+            Ok(())
+        }
+        Command::Refs {
+            path,
+            identifier,
+            max_results,
+            offset,
+            no_gitignore,
+            json: as_json,
+        } => {
+            let report = refs::find_references_paginated(
+                &path,
+                &identifier,
+                max_results,
+                offset,
+                !no_gitignore,
+            )?;
+            if as_json {
+                println!("{}", serde_json::to_string_pretty(&report).unwrap());
+            } else {
+                println!(
+                    "sympatch refs '{}' in {} ({}/{} hits, offset={}, {}/{} parsed/scanned, skipped={}, mode={})",
                     report.identifier,
                     report.root,
+                    report.returned_hits,
                     report.total_hits,
+                    report.offset,
                     report.files_parsed,
                     report.files_scanned,
-                    if report.truncated { ", truncated" } else { "" }
+                    report.files_skipped,
+                    report.resolution_mode
                 );
                 for h in &report.hits {
                     let sym = h.enclosing_symbol.as_deref().unwrap_or("<top-level>");
@@ -751,6 +888,107 @@ fn run(cli: Cli) -> Result<()> {
             }
             Ok(())
         }
+        Command::Diff {
+            before,
+            after,
+            json: as_json,
+        } => {
+            let report = diff::diff_files(&before, &after)?;
+            if as_json {
+                println!("{}", serde_json::to_string_pretty(&report).unwrap());
+            } else {
+                println!(
+                    "sympatch diff ({}, mode={}): {} symbol changes, +{} -{} imports",
+                    report.path,
+                    report.diff_mode,
+                    report.symbols.len(),
+                    report.imports.added.len(),
+                    report.imports.removed.len()
+                );
+                for s in &report.symbols {
+                    println!(
+                        "  {:?} {} ({})",
+                        s.change,
+                        s.qualified_name,
+                        s.kind.as_str()
+                    );
+                }
+            }
+            Ok(())
+        }
+        Command::Impact {
+            root,
+            identifier,
+            max_hits,
+            json: as_json,
+        } => {
+            let report = impact::analyze_impact(&root, &identifier, max_hits)?;
+            if as_json {
+                println!("{}", serde_json::to_string_pretty(&report).unwrap());
+            } else {
+                println!(
+                    "sympatch impact '{}' (mode={}): {} defs, {} callers, {} test files",
+                    report.identifier,
+                    report.resolution_mode,
+                    report.definitions.len(),
+                    report.callers.len(),
+                    report.affected_test_files.len()
+                );
+            }
+            Ok(())
+        }
+        Command::Context {
+            root,
+            file,
+            symbol,
+            max_bytes,
+            max_estimated_tokens,
+            json: as_json,
+        } => {
+            let bundle =
+                impact::pack_context(&root, &file, &symbol, max_bytes, max_estimated_tokens)?;
+            if as_json {
+                println!("{}", serde_json::to_string_pretty(&bundle).unwrap());
+            } else {
+                println!(
+                    "// context {}::{} ({} B, ~{} est tokens, {} callers, {} omitted)",
+                    bundle.path,
+                    bundle.target_symbol,
+                    bundle.total_bytes,
+                    bundle.estimated_tokens_heuristic,
+                    bundle.related_callers.len(),
+                    bundle.omitted_callers
+                );
+                println!("{}", bundle.target_source);
+            }
+            Ok(())
+        }
+        Command::LspCheck { json: as_json } => {
+            let specs: Vec<_> = [
+                Language::Rust,
+                Language::TypeScript,
+                Language::Python,
+                Language::Go,
+                Language::Cpp,
+            ]
+            .into_iter()
+            .filter_map(lsp::discover_lsp_server)
+            .collect();
+            if as_json {
+                println!("{}", serde_json::to_string_pretty(&specs).unwrap());
+            } else {
+                for s in specs {
+                    println!(
+                        "  {:12} {:28} available={} path={}",
+                        s.language.as_str(),
+                        s.command,
+                        s.available,
+                        s.resolved_path.as_deref().unwrap_or("-")
+                    );
+                }
+            }
+            Ok(())
+        }
     }
 }
 
@@ -796,6 +1034,11 @@ fn build_cli_op(
             content: need_content(content)?,
             expected_symbol_hash,
         },
+        OpKind::ReplaceSignature => PatchOp::ReplaceSignature {
+            symbol,
+            content: need_content(content)?,
+            expected_symbol_hash,
+        },
         OpKind::InsertBefore => PatchOp::InsertBefore {
             symbol,
             content: need_content(content)?,
@@ -828,6 +1071,9 @@ fn build_cli_op(
             expected_symbol_hash,
         },
         OpKind::EnsureImport => PatchOp::EnsureImport {
+            import: need_content(content)?,
+        },
+        OpKind::RemoveImport => PatchOp::RemoveImport {
             import: need_content(content)?,
         },
         OpKind::CreateFile => PatchOp::CreateFile {

@@ -1,6 +1,6 @@
 [package]
 name = "sympatch"
-version = "0.5.0"
+version = "0.6.0"
 edition = "2024"
 description = "AST-symbol patch engine and conflict-free concurrent editor for coding agents (CLI + MCP)"
 license = "MIT"
@@ -36,6 +36,7 @@ tree-sitter-typescript = "0.23"
 yaml-rust2 = "0.10"
 
 [dev-dependencies]
+proptest = "1.6"
 tempfile = "3.19"
 
 [profile.release]

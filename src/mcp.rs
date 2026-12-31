@@ -5,9 +5,12 @@ use std::path::PathBuf;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
+use crate::cache;
+use crate::diff;
 use crate::error::SympatchError;
 use crate::history;
-use crate::lang::SymbolKind;
+use crate::impact;
+use crate::lang::{Language, SymbolKind};
 use crate::merge::{
     BatchPatchRequest, FilePatchRequest, OutlineFilter, filter_outline_symbols, outline_file,
     patch_batch, patch_file, read_lines_from_file, read_symbol_slice_from_file,
@@ -187,7 +190,7 @@ fn tool_definitions() -> Value {
                     "ops": {
                         "type": "array",
                         "minItems": 1,
-                        "description": "Ordered list of patch operations (replace_symbol, replace_body, insert_before, insert_after, insert_inside, delete_symbol, rename_symbol, ensure_import, create_file, replace_lines).",
+                        "description": "Ordered list of patch operations (replace_symbol, replace_body, replace_signature, insert_before, insert_after, insert_inside, delete_symbol, rename_symbol, ensure_import, remove_import, create_file, replace_lines).",
                         "items": { "type": "object" }
                     },
                     "base_file_hash": {
@@ -199,6 +202,10 @@ fn tool_definitions() -> Value {
                         "additionalProperties": { "type": "string" },
                         "description": "Optional map of symbol_query -> expected symbol_hash for concurrent auto-merge."
                     },
+                    "idempotency_key": {
+                        "type": "string",
+                        "description": "Optional idempotency key; retries with the same key return the cached receipt without duplicating side effects."
+                    },
                     "dry_run": { "type": "boolean", "default": false },
                     "allow_syntax_errors": { "type": "boolean", "default": false }
                 }
@@ -206,7 +213,7 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "sympatch_batch",
-            "description": "Atomically apply structural AST patches (including create_file and replace_lines) across multiple files with deadlock-free locking, in-memory validation, and rollback on failure.",
+            "description": "Atomically apply structural AST patches (including create_file and replace_lines) across multiple files with deadlock-free locking, durable WAL, in-memory validation, and rollback on failure.",
             "inputSchema": {
                 "type": "object",
                 "required": ["files"],
@@ -216,6 +223,7 @@ fn tool_definitions() -> Value {
                         "minItems": 1,
                         "items": { "type": "object" }
                     },
+                    "idempotency_key": { "type": "string" },
                     "dry_run": { "type": "boolean", "default": false },
                     "allow_syntax_errors": { "type": "boolean", "default": false }
                 }
@@ -223,7 +231,7 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "sympatch_stats",
-            "description": "Return measured telemetry counters (context bytes saved, syntax errors blocked, concurrent auto-merges, and PreToolUse hook heals). Optionally reset counters.",
+            "description": "Return measured telemetry counters (context bytes saved, syntax errors blocked, concurrent auto-merges, hook heals, and content-addressed AST cache metrics). Optionally reset counters.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -233,7 +241,7 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "sympatch_undo",
-            "description": "Atomically undo a recent sympatch_patch, sympatch_batch, sympatch_rename_project, or PreToolUse-guarded edit_file/write_file transaction with CAS hash verification, or list available undo history entries.",
+            "description": "Atomically undo a recent sympatch_patch, sympatch_batch, sympatch_rename_project, or PreToolUse-guarded edit_file/write_file transaction with CAS hash and checksum verification, or list available undo history entries.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -245,8 +253,31 @@ fn tool_definitions() -> Value {
             }
         },
         {
+            "name": "sympatch_redo",
+            "description": "Atomically re-apply a previously undone transaction with CAS verification, or list available redo entries.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "list": { "type": "boolean", "default": false },
+                    "id": { "type": "string" },
+                    "force": { "type": "boolean", "default": false },
+                    "dry_run": { "type": "boolean", "default": false }
+                }
+            }
+        },
+        {
+            "name": "sympatch_recover",
+            "description": "Inspect WAL journal for crashed or incomplete transactions and safely roll back partial writes or promote completed commits without overwriting external modifications.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "dry_run": { "type": "boolean", "default": false }
+                }
+            }
+        },
+        {
             "name": "sympatch_refs",
-            "description": "Find exact Tree-sitter AST identifier references in parallel across a file or directory (respecting .gitignore, skipping comments, string literals, and build directories) with enclosing symbol names and hashes.",
+            "description": "Find exact Tree-sitter AST identifier references in parallel across a file or directory (respecting .gitignore, skipping comments and strings) with accurate total_hits, returned_hits, pagination offset, and completeness reporting.",
             "inputSchema": {
                 "type": "object",
                 "required": ["path", "identifier"],
@@ -254,13 +285,14 @@ fn tool_definitions() -> Value {
                     "path": { "type": "string", "description": "File or root directory to search." },
                     "identifier": { "type": "string", "description": "Exact identifier name to find." },
                     "max_results": { "type": "integer", "minimum": 1, "default": 200 },
+                    "offset": { "type": "integer", "minimum": 0, "default": 0 },
                     "respect_gitignore": { "type": "boolean", "default": true }
                 }
             }
         },
         {
             "name": "sympatch_rename_project",
-            "description": "Atomically rename an exact Tree-sitter AST identifier across all matching files under a root directory (respecting .gitignore, skipping comments and strings), validating syntax before writing and recording one unified CAS undo entry.",
+            "description": "Atomically rename an exact Tree-sitter AST identifier across all matching files under a root directory (respecting .gitignore, skipping comments and strings), validating differential syntax before writing and recording one unified WAL/CAS undo entry.",
             "inputSchema": {
                 "type": "object",
                 "required": ["path", "identifier", "new_name"],
@@ -272,6 +304,38 @@ fn tool_definitions() -> Value {
                     "allow_syntax_errors": { "type": "boolean", "default": false },
                     "max_files": { "type": "integer", "minimum": 1, "default": 200 },
                     "respect_gitignore": { "type": "boolean", "default": true }
+                }
+            }
+        },
+        {
+            "name": "sympatch_diff",
+            "description": "Compute a structural AST symbol, import, and differential syntax diagnostic diff between two files or inline source strings.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "before_path": { "type": "string", "description": "Path to baseline file." },
+                    "after_path": { "type": "string", "description": "Path to modified file." },
+                    "path": { "type": "string", "description": "Logical filename (for language detection) when diffing inline before_source and after_source." },
+                    "before_source": { "type": "string" },
+                    "after_source": { "type": "string" }
+                }
+            }
+        },
+        {
+            "name": "sympatch_impact",
+            "description": "Analyze structural reverse dependencies (definitions, enclosing callers, affected test files) or pack a byte/token-budgeted context bundle (target symbol + imports + caller signatures).",
+            "inputSchema": {
+                "type": "object",
+                "required": ["path"],
+                "properties": {
+                    "mode": { "type": "string", "enum": ["impact", "context"], "default": "impact" },
+                    "path": { "type": "string", "description": "Workspace root directory." },
+                    "identifier": { "type": "string", "description": "Identifier for impact analysis (mode=impact)." },
+                    "file": { "type": "string", "description": "Target file path (mode=context)." },
+                    "symbol": { "type": "string", "description": "Target symbol query (mode=context)." },
+                    "max_hits": { "type": "integer", "minimum": 1 },
+                    "max_bytes": { "type": "integer", "minimum": 1 },
+                    "max_estimated_tokens": { "type": "integer", "minimum": 1 }
                 }
             }
         }
@@ -297,13 +361,54 @@ struct UndoArgs {
 }
 
 #[derive(Debug, Deserialize)]
+struct RecoverArgs {
+    #[serde(default)]
+    dry_run: bool,
+}
+
+#[derive(Debug, Deserialize)]
 struct RefsArgs {
     path: PathBuf,
     identifier: String,
     #[serde(default)]
     max_results: Option<usize>,
+    #[serde(default)]
+    offset: usize,
     #[serde(default = "default_true")]
     respect_gitignore: bool,
+}
+
+#[derive(Debug, Deserialize)]
+struct DiffArgs {
+    #[serde(default)]
+    before_path: Option<PathBuf>,
+    #[serde(default)]
+    after_path: Option<PathBuf>,
+    #[serde(default)]
+    path: Option<PathBuf>,
+    #[serde(default)]
+    before_source: Option<String>,
+    #[serde(default)]
+    after_source: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct ImpactArgs {
+    #[serde(default)]
+    mode: Option<String>,
+    path: PathBuf,
+    #[serde(default)]
+    identifier: Option<String>,
+    #[serde(default)]
+    file: Option<PathBuf>,
+    #[serde(default)]
+    symbol: Option<String>,
+    #[serde(default)]
+    max_hits: Option<usize>,
+    #[serde(default)]
+    max_bytes: Option<usize>,
+    #[serde(default)]
+    max_estimated_tokens: Option<usize>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -358,6 +463,8 @@ struct PatchArgs {
     dry_run: bool,
     #[serde(default)]
     allow_syntax_errors: bool,
+    #[serde(default)]
+    idempotency_key: Option<String>,
 }
 
 fn default_true() -> bool {
@@ -503,6 +610,7 @@ fn handle_tool_call(params: &Value) -> std::result::Result<Value, JsonRpcError> 
                 base_symbol_hashes: args.base_symbol_hashes,
                 dry_run: args.dry_run,
                 allow_syntax_errors: args.allow_syntax_errors,
+                idempotency_key: args.idempotency_key,
             });
             match &res {
                 Ok(r) => stats::record(|st| {
@@ -564,7 +672,16 @@ fn handle_tool_call(params: &Value) -> std::result::Result<Value, JsonRpcError> 
             } else {
                 stats::load_default_report()
             };
-            report.map(|r| serde_json::to_value(r).unwrap())
+            report.map(|r| {
+                let mut val = serde_json::to_value(r).unwrap();
+                if let Some(obj) = val.as_object_mut() {
+                    obj.insert(
+                        "cache".into(),
+                        serde_json::to_value(cache::cache_metrics()).unwrap(),
+                    );
+                }
+                val
+            })
         }
         "sympatch_undo" => {
             let args: UndoArgs = serde_json::from_value(arguments).map_err(|e| JsonRpcError {
@@ -579,16 +696,40 @@ fn handle_tool_call(params: &Value) -> std::result::Result<Value, JsonRpcError> 
                     .map(|r| serde_json::to_value(r).unwrap())
             }
         }
+        "sympatch_redo" => {
+            let args: UndoArgs = serde_json::from_value(arguments).map_err(|e| JsonRpcError {
+                code: -32602,
+                message: format!("invalid arguments for sympatch_redo: {e}"),
+                data: None,
+            })?;
+            if args.list {
+                history::list_redo_entries().map(|entries| json!({ "entries": entries }))
+            } else {
+                history::redo_transaction(args.id.as_deref(), args.force, args.dry_run)
+                    .map(|r| serde_json::to_value(r).unwrap())
+            }
+        }
+        "sympatch_recover" => {
+            let args: RecoverArgs =
+                serde_json::from_value(arguments).map_err(|e| JsonRpcError {
+                    code: -32602,
+                    message: format!("invalid arguments for sympatch_recover: {e}"),
+                    data: None,
+                })?;
+            history::recover_incomplete_transactions(args.dry_run)
+                .map(|r| serde_json::to_value(r).unwrap())
+        }
         "sympatch_refs" => {
             let args: RefsArgs = serde_json::from_value(arguments).map_err(|e| JsonRpcError {
                 code: -32602,
                 message: format!("invalid arguments for sympatch_refs: {e}"),
                 data: None,
             })?;
-            refs::find_references_with_options(
+            refs::find_references_paginated(
                 &args.path,
                 &args.identifier,
                 args.max_results,
+                args.offset,
                 args.respect_gitignore,
             )
             .map(|r| serde_json::to_value(r).unwrap())
@@ -623,6 +764,66 @@ fn handle_tool_call(params: &Value) -> std::result::Result<Value, JsonRpcError> 
                 }),
             }
             res.map(|r| serde_json::to_value(r).unwrap())
+        }
+        "sympatch_diff" => {
+            let args: DiffArgs = serde_json::from_value(arguments).map_err(|e| JsonRpcError {
+                code: -32602,
+                message: format!("invalid arguments for sympatch_diff: {e}"),
+                data: None,
+            })?;
+            match (
+                args.before_path,
+                args.after_path,
+                args.path,
+                args.before_source,
+                args.after_source,
+            ) {
+                (Some(bp), Some(ap), _, _, _) => {
+                    diff::diff_files(&bp, &ap).map(|r| serde_json::to_value(r).unwrap())
+                }
+                (_, _, Some(p), Some(bs), Some(asrc)) => {
+                    let lang =
+                        Language::from_path(&p).ok_or_else(|| SympatchError::UnsupportedLanguage {
+                            path: p.display().to_string(),
+                        });
+                    lang.and_then(|l| diff::diff_source(&bs, &asrc, l, &p.display().to_string()))
+                        .map(|r| serde_json::to_value(r).unwrap())
+                }
+                _ => Err(SympatchError::InvalidOperation {
+                    message:
+                        "provide (before_path, after_path) or (path, before_source, after_source)"
+                            .into(),
+                }),
+            }
+        }
+        "sympatch_impact" => {
+            let args: ImpactArgs = serde_json::from_value(arguments).map_err(|e| JsonRpcError {
+                code: -32602,
+                message: format!("invalid arguments for sympatch_impact: {e}"),
+                data: None,
+            })?;
+            match args.mode.as_deref().unwrap_or("impact") {
+                "context" => match (args.file, args.symbol) {
+                    (Some(f), Some(s)) => impact::pack_context(
+                        &args.path,
+                        &f,
+                        &s,
+                        args.max_bytes,
+                        args.max_estimated_tokens,
+                    )
+                    .map(|r| serde_json::to_value(r).unwrap()),
+                    _ => Err(SympatchError::InvalidOperation {
+                        message: "mode=context requires 'file' and 'symbol'".into(),
+                    }),
+                },
+                _ => match args.identifier {
+                    Some(ident) => impact::analyze_impact(&args.path, &ident, args.max_hits)
+                        .map(|r| serde_json::to_value(r).unwrap()),
+                    None => Err(SympatchError::InvalidOperation {
+                        message: "mode=impact requires 'identifier'".into(),
+                    }),
+                },
+            }
         }
         unknown => {
             return Err(JsonRpcError {
@@ -694,7 +895,7 @@ mod tests {
         assert_eq!(responses[0]["result"]["serverInfo"]["name"], "sympatch");
 
         let tools = responses[1]["result"]["tools"].as_array().unwrap();
-        assert_eq!(tools.len(), 8);
+        assert_eq!(tools.len(), 12);
 
         let outline_text = responses[2]["result"]["content"][0]["text"]
             .as_str()
