@@ -19,6 +19,17 @@ pub struct SyntaxErrorInfo {
     pub snippet: String,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SymbolConflictDetails {
+    pub path: String,
+    pub symbol: String,
+    pub expected_hash: String,
+    pub actual_hash: String,
+    pub current_start_line: usize,
+    pub current_end_line: usize,
+    pub current_source: String,
+}
+
 #[derive(Debug, Error)]
 pub enum SympatchError {
     #[error("unsupported language for path: {path}")]
@@ -46,17 +57,13 @@ pub enum SympatchError {
     },
 
     #[error(
-        "concurrent symbol conflict on '{symbol}' in {path}: expected hash {expected_hash}, found {actual_hash}"
+        "concurrent symbol conflict on '{}' in {}: expected hash {}, found {}",
+        .0.symbol,
+        .0.path,
+        .0.expected_hash,
+        .0.actual_hash
     )]
-    SymbolConflict {
-        path: String,
-        symbol: String,
-        expected_hash: String,
-        actual_hash: String,
-        current_start_line: usize,
-        current_end_line: usize,
-        current_source: String,
-    },
+    SymbolConflict(Box<SymbolConflictDetails>),
 
     #[error(
         "file {path} changed on disk (expected file hash {expected_file_hash}, found {actual_file_hash}); {hint}"
@@ -124,26 +131,10 @@ impl SympatchError {
                     "errors": errors,
                 })),
             },
-            Self::SymbolConflict {
-                path,
-                symbol,
-                expected_hash,
-                actual_hash,
-                current_start_line,
-                current_end_line,
-                current_source,
-            } => ErrorPayload {
+            Self::SymbolConflict(details) => ErrorPayload {
                 code: "SYMBOL_CONFLICT".into(),
                 message: self.to_string(),
-                details: Some(serde_json::json!({
-                    "path": path,
-                    "symbol": symbol,
-                    "expected_hash": expected_hash,
-                    "actual_hash": actual_hash,
-                    "current_start_line": current_start_line,
-                    "current_end_line": current_end_line,
-                    "current_source": current_source,
-                })),
+                details: Some(serde_json::to_value(details.as_ref()).unwrap()),
             },
             Self::StaleFile {
                 path,

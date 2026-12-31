@@ -9,7 +9,7 @@ use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
-use crate::error::{Result, SympatchError};
+use crate::error::{Result, SymbolConflictDetails, SympatchError};
 use crate::hash;
 use crate::lang::{Language, Outline, index_source, resolve_symbol};
 use crate::patch::{
@@ -395,7 +395,7 @@ fn plan_file_patch(
             && validated_symbols.insert(target.to_string())
         {
             let sym = resolve_symbol(&disk_outline.symbols, target).map_err(|_| {
-                SympatchError::SymbolConflict {
+                SympatchError::SymbolConflict(Box::new(SymbolConflictDetails {
                     path: path_label.clone(),
                     symbol: target.to_string(),
                     expected_hash: exp.to_string(),
@@ -403,19 +403,22 @@ fn plan_file_patch(
                     current_start_line: 0,
                     current_end_line: 0,
                     current_source: String::new(),
-                }
+                }))
             })?;
 
             if sym.symbol_hash != exp {
-                return Err(SympatchError::SymbolConflict {
-                    path: path_label.clone(),
-                    symbol: sym.qualified_name.clone(),
-                    expected_hash: exp.to_string(),
-                    actual_hash: sym.symbol_hash.clone(),
-                    current_start_line: sym.start_line,
-                    current_end_line: sym.end_line,
-                    current_source: disk_source[sym.full_span.start..sym.full_span.end].to_string(),
-                });
+                return Err(SympatchError::SymbolConflict(Box::new(
+                    SymbolConflictDetails {
+                        path: path_label.clone(),
+                        symbol: sym.qualified_name.clone(),
+                        expected_hash: exp.to_string(),
+                        actual_hash: sym.symbol_hash.clone(),
+                        current_start_line: sym.start_line,
+                        current_end_line: sym.end_line,
+                        current_source: disk_source[sym.full_span.start..sym.full_span.end]
+                            .to_string(),
+                    },
+                )));
             }
         }
     }
@@ -622,13 +625,9 @@ mod tests {
         .unwrap_err();
 
         match err_b {
-            SympatchError::SymbolConflict {
-                symbol,
-                current_source,
-                ..
-            } => {
-                assert_eq!(symbol, "compute");
-                assert!(current_source.contains("x * 2"));
+            SympatchError::SymbolConflict(details) => {
+                assert_eq!(details.symbol, "compute");
+                assert!(details.current_source.contains("x * 2"));
             }
             other => panic!("expected SymbolConflict, got {other:?}"),
         }

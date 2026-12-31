@@ -238,7 +238,7 @@ pub fn index_source(source: &str, lang: Language, path_label: &str) -> Result<Ou
             collect_ts_js(tree.root_node(), source, lang, &mut scope, &mut symbols)
         }
         Language::Python => collect_python(tree.root_node(), source, &mut scope, &mut symbols),
-        Language::Go => collect_go(tree.root_node(), source, &mut scope, &mut symbols),
+        Language::Go => collect_go(tree.root_node(), source, &scope, &mut symbols),
     }
 
     // Assign deterministic occurrence ordinals per qualified_name.
@@ -807,7 +807,7 @@ fn collect_ts_js_class_members(
     class_body: Node<'_>,
     source: &str,
     lang: Language,
-    scope: &mut Vec<String>,
+    scope: &[String],
     out: &mut Vec<Symbol>,
 ) {
     let mut cursor = class_body.walk();
@@ -898,7 +898,7 @@ fn collect_python(node: Node<'_>, source: &str, scope: &mut Vec<String>, out: &m
 // Go
 // ============================================================================
 
-fn collect_go(node: Node<'_>, source: &str, scope: &mut Vec<String>, out: &mut Vec<Symbol>) {
+fn collect_go(node: Node<'_>, source: &str, scope: &[String], out: &mut Vec<Symbol>) {
     let mut cursor = node.walk();
     for child in node.children(&mut cursor) {
         match child.kind() {
@@ -954,10 +954,8 @@ fn collect_go(node: Node<'_>, source: &str, scope: &mut Vec<String>, out: &mut V
                             Some("struct_type") => {
                                 let b = type_node.and_then(|t| {
                                     let mut c = t.walk();
-                                    let found = t
-                                        .children(&mut c)
-                                        .find(|n| n.kind() == "field_declaration_list");
-                                    found
+                                    t.children(&mut c)
+                                        .find(|n| n.kind() == "field_declaration_list")
                                 });
                                 (SymbolKind::Struct, b)
                             }

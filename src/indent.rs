@@ -94,7 +94,7 @@ pub fn detect_indent_unit(source: &str) -> String {
     let mut prev = 0usize;
     for &sp in &space_indents {
         let diff = sp.abs_diff(prev);
-        if diff >= 2 && diff <= 8 {
+        if (2..=8).contains(&diff) {
             deltas[diff] += 1;
         }
         prev = sp;

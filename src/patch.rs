@@ -1,7 +1,7 @@
 use serde::{Deserialize, Serialize};
 use similar::TextDiff;
 
-use crate::error::{Result, SympatchError};
+use crate::error::{Result, SymbolConflictDetails, SympatchError};
 use crate::hash;
 use crate::indent::{
     Eol, detect_eol, detect_indent_unit, line_indent_at, line_start_offset, normalize_eol,
@@ -367,15 +367,17 @@ fn verify_expected_hash(
     if let Some(exp) = expected
         && sym.symbol_hash != exp
     {
-        return Err(SympatchError::SymbolConflict {
-            path: path_label.to_string(),
-            symbol: sym.qualified_name.clone(),
-            expected_hash: exp.to_string(),
-            actual_hash: sym.symbol_hash.clone(),
-            current_start_line: sym.start_line,
-            current_end_line: sym.end_line,
-            current_source: source[sym.full_span.start..sym.full_span.end].to_string(),
-        });
+        return Err(SympatchError::SymbolConflict(Box::new(
+            SymbolConflictDetails {
+                path: path_label.to_string(),
+                symbol: sym.qualified_name.clone(),
+                expected_hash: exp.to_string(),
+                actual_hash: sym.symbol_hash.clone(),
+                current_start_line: sym.start_line,
+                current_end_line: sym.end_line,
+                current_source: source[sym.full_span.start..sym.full_span.end].to_string(),
+            },
+        )));
     }
     Ok(())
 }
@@ -823,7 +825,7 @@ fn do_rename_symbol(
             if start >= search_range.start
                 && end <= search_range.end
                 && is_identifier_node_kind(node.kind())
-                && &source[start..end] == old_ident
+                && source[start..end] == old_ident
             {
                 matches.push(ByteSpan { start, end });
             }
