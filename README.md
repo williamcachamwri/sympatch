@@ -20,6 +20,10 @@ Coding agents typically edit source files by reading whole files and submitting 
 | JavaScript / JSX | `.js`, `.mjs`, `.cjs`, `.jsx` | `function`, arrow/function `const`, `class`, methods (including `export` wrappers) |
 | Python | `.py`, `.pyi` | `def`, `async def`, `class`, methods (including `@decorator` blocks) |
 | Go | `.go` | `func`, receiver methods (`Type.Method`), `type` (`struct`, `interface`, alias), single-spec `const`/`var` |
+| C | `.c`, `.h` | functions (including pointer declarators), `struct`, `enum`, `typedef`, `#define` function macros |
+| C++ | `.cpp`, `.cc`, `.cxx`, `.hpp`, `.hh`, `.hxx` | namespaces, `template` declarations, `class`/`struct` & methods, out-of-line `Class::method`, `enum`, `typedef`, macros |
+| JSON | `.json` | top-level keys & object sections (with JSONC comment safety for `tsconfig*.json`, `plugin.json`, VS Code settings) |
+| TOML | `.toml` | `[table]` and `[[array_table]]` sections with spec-compliant TOML syntax validation |
 
 ## Operations
 
@@ -131,7 +135,8 @@ Exposed MCP tools:
 
 `sympatch hook pre-tool-use` pairs with native `edit_file` / `write_file` tools so native UI diff summaries stay intact while gaining:
 
-- **Pre-write Tree-sitter syntax guard**: blocks edits introducing new `ERROR`/`MISSING` nodes before disk writes.
+- **Pre-write Tree-sitter / TOML syntax guard**: blocks edits introducing new syntax errors before disk writes, using lazy baseline parsing (skips baseline re-parse when the result is error-free).
+- **Large / minified file guard**: automatically skips hook parsing on files larger than 512 KiB or minified bundles with lines over 8 KiB.
 - **Layered drift auto-healing via `overwrite`**: heals `\r\n`/`\n` mismatches, indentation drift, and formatter line-wrapping drift via an unambiguous token-stream matcher (preserving internal string/comment whitespace and Rust lifetimes).
 - **Local telemetry (`sympatch stats`)**: atomically records real byte savings, syntax blocks, concurrent auto-merges, and hook heals to `SYMPATCH_STATS_PATH`, `$PLUGIN_DATA/stats.json`, or `~/.sympatch/stats.json`.
 
