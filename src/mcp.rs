@@ -7,12 +7,13 @@ use serde_json::{Value, json};
 
 use crate::error::SympatchError;
 use crate::history;
+use crate::lang::SymbolKind;
 use crate::merge::{
-    BatchPatchRequest, FilePatchRequest, outline_file, patch_batch, patch_file,
-    read_symbol_from_file,
+    BatchPatchRequest, FilePatchRequest, OutlineFilter, filter_outline_symbols, outline_file,
+    patch_batch, patch_file, read_lines_from_file, read_symbol_slice_from_file,
 };
 use crate::patch::PatchOp;
-use crate::refs;
+use crate::refs::{self, ProjectRenameRequest};
 use crate::stats;
 
 const PROTOCOL_VERSION: &str = "2024-11-05";
@@ -140,40 +141,44 @@ fn tool_definitions() -> Value {
     json!([
         {
             "name": "sympatch_outline",
-            "description": "Parse a source file with Tree-sitter and return a compact symbol outline with qualified names, kinds, line ranges, signatures, file_hash, and per-symbol hashes.",
+            "description": "Parse a source file with Tree-sitter and return a compact symbol outline with qualified names, kinds, line ranges, signatures, file_hash, and per-symbol hashes. Supports optional filtering by query, kind, or max_depth.",
             "inputSchema": {
                 "type": "object",
                 "required": ["path"],
                 "properties": {
-                    "path": { "type": "string", "description": "Path to the source file (.rs, .ts, .tsx, .js, .jsx, .py, .go, .c, .h, .cpp, .hpp, .java, .cs, .sh, .rb, .php, .html, .css, .json, .toml, .yaml, .yml, .md)." }
+                    "path": { "type": "string", "description": "Path to the source file (.rs, .ts, .tsx, .js, .jsx, .py, .go, .c, .h, .cpp, .hpp, .java, .cs, .sh, .rb, .php, .html, .css, .json, .toml, .yaml, .yml, .md)." },
+                    "query": { "type": "string", "description": "Optional case-insensitive substring filter on qualified_name or signature." },
+                    "kind": { "type": "string", "description": "Optional symbol kind filter (function, method, struct, enum, trait, impl, class, interface, type_alias, const, static, var, module, macro)." },
+                    "max_depth": { "type": "integer", "minimum": 0, "description": "Optional nesting depth limit (0 = top-level only, 1 = top-level and direct members)." }
                 }
             }
         },
         {
             "name": "sympatch_read",
-            "description": "Read exact source code, line range, file_hash, and symbol_hash for one or more symbols without loading the full file.",
+            "description": "Read exact source code, line range, file_hash, and symbol_hash for one or more symbols (optionally sliced by start_line/end_line), or read a raw line range when symbols is omitted.",
             "inputSchema": {
                 "type": "object",
-                "required": ["path", "symbols"],
+                "required": ["path"],
                 "properties": {
                     "path": { "type": "string", "description": "Path to the source file." },
                     "symbols": {
                         "type": "array",
                         "items": { "type": "string" },
-                        "minItems": 1,
-                        "description": "One or more symbol queries (qualified name, unambiguous leaf name, or name#ordinal)."
+                        "description": "Symbol queries (qualified name, unambiguous leaf name, or name#ordinal). Omit with start_line to read raw lines."
                     },
                     "include_leading": {
                         "type": "boolean",
                         "default": true,
                         "description": "Include contiguous leading doc comments, attributes, or decorators."
-                    }
+                    },
+                    "start_line": { "type": "integer", "minimum": 1, "description": "Optional 1-indexed inclusive start line (slices symbol output or reads raw file lines when symbols is omitted)." },
+                    "end_line": { "type": "integer", "minimum": 1, "description": "Optional 1-indexed inclusive end line." }
                 }
             }
         },
         {
             "name": "sympatch_patch",
-            "description": "Apply structural AST symbol patch operations with automatic indentation/EOL matching, pre-write Tree-sitter syntax verification, and concurrent symbol-level CAS auto-merge.",
+            "description": "Apply structural AST symbol patch operations (or create_file / replace_lines) with automatic indentation/EOL matching, pre-write Tree-sitter syntax verification, and concurrent symbol-level CAS auto-merge.",
             "inputSchema": {
                 "type": "object",
                 "required": ["path", "ops"],
@@ -182,7 +187,7 @@ fn tool_definitions() -> Value {
                     "ops": {
                         "type": "array",
                         "minItems": 1,
-                        "description": "Ordered list of AST patch operations (replace_symbol, replace_body, insert_before, insert_after, insert_inside, delete_symbol, rename_symbol, ensure_import).",
+                        "description": "Ordered list of patch operations (replace_symbol, replace_body, insert_before, insert_after, insert_inside, delete_symbol, rename_symbol, ensure_import, create_file, replace_lines).",
                         "items": { "type": "object" }
                     },
                     "base_file_hash": {
@@ -201,7 +206,7 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "sympatch_batch",
-            "description": "Atomically apply structural AST patches across multiple files with deadlock-free locking, in-memory validation, and rollback on failure.",
+            "description": "Atomically apply structural AST patches (including create_file and replace_lines) across multiple files with deadlock-free locking, in-memory validation, and rollback on failure.",
             "inputSchema": {
                 "type": "object",
                 "required": ["files"],
@@ -228,7 +233,7 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "sympatch_undo",
-            "description": "Atomically undo a recent sympatch_patch or sympatch_batch transaction with CAS hash verification, or list available undo history entries.",
+            "description": "Atomically undo a recent sympatch_patch, sympatch_batch, sympatch_rename_project, or PreToolUse-guarded edit_file/write_file transaction with CAS hash verification, or list available undo history entries.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -241,14 +246,32 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "sympatch_refs",
-            "description": "Find exact Tree-sitter AST identifier references across a file or directory (skips comments, string literals, and build directories) with enclosing symbol names and hashes.",
+            "description": "Find exact Tree-sitter AST identifier references in parallel across a file or directory (respecting .gitignore, skipping comments, string literals, and build directories) with enclosing symbol names and hashes.",
             "inputSchema": {
                 "type": "object",
                 "required": ["path", "identifier"],
                 "properties": {
                     "path": { "type": "string", "description": "File or root directory to search." },
                     "identifier": { "type": "string", "description": "Exact identifier name to find." },
-                    "max_results": { "type": "integer", "minimum": 1, "default": 200 }
+                    "max_results": { "type": "integer", "minimum": 1, "default": 200 },
+                    "respect_gitignore": { "type": "boolean", "default": true }
+                }
+            }
+        },
+        {
+            "name": "sympatch_rename_project",
+            "description": "Atomically rename an exact Tree-sitter AST identifier across all matching files under a root directory (respecting .gitignore, skipping comments and strings), validating syntax before writing and recording one unified CAS undo entry.",
+            "inputSchema": {
+                "type": "object",
+                "required": ["path", "identifier", "new_name"],
+                "properties": {
+                    "path": { "type": "string", "description": "File or root directory to rename across." },
+                    "identifier": { "type": "string", "description": "Exact current identifier name." },
+                    "new_name": { "type": "string", "description": "New valid identifier name." },
+                    "dry_run": { "type": "boolean", "default": false },
+                    "allow_syntax_errors": { "type": "boolean", "default": false },
+                    "max_files": { "type": "integer", "minimum": 1, "default": 200 },
+                    "respect_gitignore": { "type": "boolean", "default": true }
                 }
             }
         }
@@ -279,19 +302,48 @@ struct RefsArgs {
     identifier: String,
     #[serde(default)]
     max_results: Option<usize>,
+    #[serde(default = "default_true")]
+    respect_gitignore: bool,
+}
+
+#[derive(Debug, Deserialize)]
+struct RenameProjectArgs {
+    #[serde(alias = "root")]
+    path: PathBuf,
+    identifier: String,
+    new_name: String,
+    #[serde(default)]
+    dry_run: bool,
+    #[serde(default)]
+    allow_syntax_errors: bool,
+    #[serde(default)]
+    max_files: Option<usize>,
+    #[serde(default = "default_true")]
+    respect_gitignore: bool,
 }
 
 #[derive(Debug, Deserialize)]
 struct OutlineArgs {
     path: PathBuf,
+    #[serde(default)]
+    query: Option<String>,
+    #[serde(default)]
+    kind: Option<SymbolKind>,
+    #[serde(default)]
+    max_depth: Option<usize>,
 }
 
 #[derive(Debug, Deserialize)]
 struct ReadArgs {
     path: PathBuf,
+    #[serde(default)]
     symbols: Vec<String>,
     #[serde(default = "default_true")]
     include_leading: bool,
+    #[serde(default)]
+    start_line: Option<usize>,
+    #[serde(default)]
+    end_line: Option<usize>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -334,9 +386,14 @@ fn handle_tool_call(params: &Value) -> std::result::Result<Value, JsonRpcError> 
                     message: format!("invalid arguments for sympatch_outline: {e}"),
                     data: None,
                 })?;
+            let filter = OutlineFilter {
+                query: args.query,
+                kind: args.kind,
+                max_depth: args.max_depth,
+            };
             outline_file(&args.path).map(|o| {
-                let compact_symbols: Vec<Value> = o
-                    .symbols
+                let filtered = filter_outline_symbols(&o, &filter);
+                let compact_symbols: Vec<Value> = filtered
                     .iter()
                     .map(|s| {
                         json!({
@@ -356,6 +413,7 @@ fn handle_tool_call(params: &Value) -> std::result::Result<Value, JsonRpcError> 
                     "file_hash": o.file_hash,
                     "total_lines": o.total_lines,
                     "total_bytes": o.total_bytes,
+                    "total_symbols": o.symbols.len(),
                     "syntax_errors": o.syntax_errors,
                     "symbols": compact_symbols,
                 });
@@ -377,16 +435,35 @@ fn handle_tool_call(params: &Value) -> std::result::Result<Value, JsonRpcError> 
                 message: format!("invalid arguments for sympatch_read: {e}"),
                 data: None,
             })?;
+            let raw_file_bytes = std::fs::metadata(&args.path).map(|m| m.len()).unwrap_or(0);
             if args.symbols.is_empty() {
-                Err(SympatchError::InvalidOperation {
-                    message: "symbols array must not be empty".into(),
-                })
+                if let Some(start) = args.start_line {
+                    read_lines_from_file(&args.path, start, args.end_line).map(|slice| {
+                        let emitted = slice.source.len() as u64;
+                        stats::record(|st| {
+                            st.read_calls += 1;
+                            st.read_raw_file_bytes += raw_file_bytes;
+                            st.read_emitted_bytes += emitted;
+                        });
+                        serde_json::to_value(slice).unwrap()
+                    })
+                } else {
+                    Err(SympatchError::InvalidOperation {
+                        message: "provide at least one symbol in 'symbols' or specify 'start_line'"
+                            .into(),
+                    })
+                }
             } else {
-                let raw_file_bytes = std::fs::metadata(&args.path).map(|m| m.len()).unwrap_or(0);
                 let mut reads = Vec::with_capacity(args.symbols.len());
                 let mut err_out = None;
                 for sym in &args.symbols {
-                    match read_symbol_from_file(&args.path, sym, args.include_leading) {
+                    match read_symbol_slice_from_file(
+                        &args.path,
+                        sym,
+                        args.include_leading,
+                        args.start_line,
+                        args.end_line,
+                    ) {
                         Ok(r) => reads.push(r),
                         Err(e) => {
                             err_out = Some(e);
@@ -508,8 +585,44 @@ fn handle_tool_call(params: &Value) -> std::result::Result<Value, JsonRpcError> 
                 message: format!("invalid arguments for sympatch_refs: {e}"),
                 data: None,
             })?;
-            refs::find_references(&args.path, &args.identifier, args.max_results)
-                .map(|r| serde_json::to_value(r).unwrap())
+            refs::find_references_with_options(
+                &args.path,
+                &args.identifier,
+                args.max_results,
+                args.respect_gitignore,
+            )
+            .map(|r| serde_json::to_value(r).unwrap())
+        }
+        "sympatch_rename_project" => {
+            let args: RenameProjectArgs =
+                serde_json::from_value(arguments).map_err(|e| JsonRpcError {
+                    code: -32602,
+                    message: format!("invalid arguments for sympatch_rename_project: {e}"),
+                    data: None,
+                })?;
+            let res = refs::rename_project(&ProjectRenameRequest {
+                root: args.path,
+                identifier: args.identifier,
+                new_name: args.new_name,
+                dry_run: args.dry_run,
+                allow_syntax_errors: args.allow_syntax_errors,
+                max_files: args.max_files,
+                respect_gitignore: args.respect_gitignore,
+            });
+            match &res {
+                Ok(r) => stats::record(|st| {
+                    st.batch_calls += 1;
+                    st.batch_files_modified += r.files_modified as u64;
+                }),
+                Err(SympatchError::SyntaxErrorIntroduced { .. }) => stats::record(|st| {
+                    st.batch_calls += 1;
+                    st.patch_syntax_blocked += 1;
+                }),
+                Err(_) => stats::record(|st| {
+                    st.batch_calls += 1;
+                }),
+            }
+            res.map(|r| serde_json::to_value(r).unwrap())
         }
         unknown => {
             return Err(JsonRpcError {
@@ -581,7 +694,7 @@ mod tests {
         assert_eq!(responses[0]["result"]["serverInfo"]["name"], "sympatch");
 
         let tools = responses[1]["result"]["tools"].as_array().unwrap();
-        assert_eq!(tools.len(), 7);
+        assert_eq!(tools.len(), 8);
 
         let outline_text = responses[2]["result"]["content"][0]["text"]
             .as_str()

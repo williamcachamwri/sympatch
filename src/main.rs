@@ -10,13 +10,14 @@ use serde_json::json;
 use sympatch::error::{Result, SympatchError};
 use sympatch::history;
 use sympatch::hook;
+use sympatch::lang::SymbolKind;
 use sympatch::mcp;
 use sympatch::merge::{
-    BatchPatchRequest, FilePatchRequest, outline_file, patch_batch, patch_file,
-    read_symbol_from_file,
+    BatchPatchRequest, FilePatchRequest, OutlineFilter, filter_outline_symbols, outline_file,
+    patch_batch, patch_file, read_lines_from_file, read_symbol_slice_from_file,
 };
 use sympatch::patch::{InsertPosition, PatchOp};
-use sympatch::refs;
+use sympatch::refs::{self, ProjectRenameRequest};
 use sympatch::stats;
 
 #[derive(Debug, Parser)]
@@ -36,16 +37,26 @@ enum Command {
     Outline {
         path: PathBuf,
         #[arg(long)]
+        query: Option<String>,
+        #[arg(long)]
+        kind: Option<String>,
+        #[arg(long)]
+        max_depth: Option<usize>,
+        #[arg(long)]
         json: bool,
     },
-    /// Read one or more symbols with exact source, line range, file_hash, and symbol_hash.
+    /// Read one or more symbols (or a raw line range) with exact source, file_hash, and symbol_hash.
     Read {
         path: PathBuf,
-        #[arg(required = true)]
+        #[arg(num_args = 0..)]
         symbols: Vec<String>,
         /// Exclude leading doc comments, attributes, and decorators.
         #[arg(long)]
         no_leading: bool,
+        #[arg(long)]
+        start_line: Option<usize>,
+        #[arg(long)]
+        end_line: Option<usize>,
         #[arg(long)]
         json: bool,
     },
@@ -68,6 +79,12 @@ enum Command {
         position: Option<PosArg>,
         #[arg(long)]
         preserve_leading: Option<bool>,
+        #[arg(long)]
+        start_line: Option<usize>,
+        #[arg(long)]
+        end_line: Option<usize>,
+        #[arg(long)]
+        auto_indent: Option<bool>,
         #[arg(long)]
         base_file_hash: Option<String>,
         #[arg(long)]
@@ -123,6 +140,24 @@ enum Command {
         #[arg(long)]
         max_results: Option<usize>,
         #[arg(long)]
+        no_gitignore: bool,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Atomically rename an exact AST identifier across a file or directory with one unified undo.
+    RenameProject {
+        path: PathBuf,
+        identifier: String,
+        new_name: String,
+        #[arg(long)]
+        max_files: Option<usize>,
+        #[arg(long)]
+        no_gitignore: bool,
+        #[arg(long)]
+        dry_run: bool,
+        #[arg(long)]
+        allow_syntax_errors: bool,
+        #[arg(long)]
         json: bool,
     },
 }
@@ -143,6 +178,8 @@ enum OpKind {
     DeleteSymbol,
     RenameSymbol,
     EnsureImport,
+    CreateFile,
+    ReplaceLines,
 }
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
@@ -162,6 +199,7 @@ fn main() -> ExitCode {
             | Command::Stats { json: true, .. }
             | Command::Undo { json: true, .. }
             | Command::Refs { json: true, .. }
+            | Command::RenameProject { json: true, .. }
     );
 
     match run(cli) {
@@ -184,12 +222,24 @@ fn run(cli: Cli) -> Result<()> {
     match cli.command {
         Command::Outline {
             path,
+            query,
+            kind,
+            max_depth,
             json: as_json,
         } => {
+            let parsed_kind = match kind {
+                Some(ref raw) => Some(parse_symbol_kind(raw)?),
+                None => None,
+            };
+            let filter = OutlineFilter {
+                query,
+                kind: parsed_kind,
+                max_depth,
+            };
             let outline = outline_file(&path)?;
+            let filtered = filter_outline_symbols(&outline, &filter);
             let emitted_bytes = if as_json {
-                let compact_symbols: Vec<_> = outline
-                    .symbols
+                let compact_symbols: Vec<_> = filtered
                     .iter()
                     .map(|s| {
                         json!({
@@ -209,6 +259,7 @@ fn run(cli: Cli) -> Result<()> {
                     "file_hash": outline.file_hash,
                     "total_lines": outline.total_lines,
                     "total_bytes": outline.total_bytes,
+                    "total_symbols": outline.symbols.len(),
                     "syntax_errors": outline.syntax_errors,
                     "symbols": compact_symbols,
                 }))
@@ -217,13 +268,15 @@ fn run(cli: Cli) -> Result<()> {
                 rendered.len() as u64
             } else {
                 let mut buf = format!(
-                    "{} ({}, {} lines, file_hash={})\n",
+                    "{} ({}, {} lines, {}/{} symbols, file_hash={})\n",
                     outline.path,
                     outline.language.as_str(),
                     outline.total_lines,
+                    filtered.len(),
+                    outline.symbols.len(),
                     outline.file_hash
                 );
-                for s in &outline.symbols {
+                for s in &filtered {
                     buf.push_str(&format!(
                         "  {:10} {:36} L{}-L{}  [{}]  {}\n",
                         s.kind.as_str(),
@@ -249,13 +302,48 @@ fn run(cli: Cli) -> Result<()> {
             path,
             symbols,
             no_leading,
+            start_line,
+            end_line,
             json: as_json,
         } => {
             let raw_file_bytes = fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+            if symbols.is_empty() {
+                let start = start_line.ok_or_else(|| SympatchError::InvalidOperation {
+                    message: "provide at least one symbol or --start-line".into(),
+                })?;
+                let slice = read_lines_from_file(&path, start, end_line)?;
+                let emitted_bytes = slice.source.len() as u64;
+                stats::record(|st| {
+                    st.read_calls += 1;
+                    st.read_raw_file_bytes += raw_file_bytes;
+                    st.read_emitted_bytes += emitted_bytes;
+                });
+                if as_json {
+                    println!("{}", serde_json::to_string_pretty(&slice).unwrap());
+                } else {
+                    println!(
+                        "// {} ({}) L{}-L{}/{} file_hash={}",
+                        slice.path,
+                        slice.language.as_str(),
+                        slice.start_line,
+                        slice.end_line,
+                        slice.total_lines,
+                        slice.file_hash
+                    );
+                    println!("{}", slice.source);
+                }
+                return Ok(());
+            }
             let include_leading = !no_leading;
             let mut results = Vec::with_capacity(symbols.len());
             for sym in &symbols {
-                results.push(read_symbol_from_file(&path, sym, include_leading)?);
+                results.push(read_symbol_slice_from_file(
+                    &path,
+                    sym,
+                    include_leading,
+                    start_line,
+                    end_line,
+                )?);
             }
             let emitted_bytes: u64 = results.iter().map(|r| r.source.len() as u64).sum();
             stats::record(|st| {
@@ -300,6 +388,9 @@ fn run(cli: Cli) -> Result<()> {
             scope,
             position,
             preserve_leading,
+            start_line,
+            end_line,
+            auto_indent,
             base_file_hash,
             expected_symbol_hash,
             dry_run,
@@ -326,6 +417,9 @@ fn run(cli: Cli) -> Result<()> {
                 scope,
                 position,
                 preserve_leading,
+                start_line,
+                end_line,
+                auto_indent,
                 expected_symbol_hash,
             )?;
 
@@ -592,9 +686,11 @@ fn run(cli: Cli) -> Result<()> {
             path,
             identifier,
             max_results,
+            no_gitignore,
             json: as_json,
         } => {
-            let report = refs::find_references(&path, &identifier, max_results)?;
+            let report =
+                refs::find_references_with_options(&path, &identifier, max_results, !no_gitignore)?;
             if as_json {
                 println!("{}", serde_json::to_string_pretty(&report).unwrap());
             } else {
@@ -617,7 +713,55 @@ fn run(cli: Cli) -> Result<()> {
             }
             Ok(())
         }
+        Command::RenameProject {
+            path,
+            identifier,
+            new_name,
+            max_files,
+            no_gitignore,
+            dry_run,
+            allow_syntax_errors,
+            json: as_json,
+        } => {
+            let res = refs::rename_project(&ProjectRenameRequest {
+                root: path,
+                identifier,
+                new_name,
+                dry_run,
+                allow_syntax_errors,
+                max_files,
+                respect_gitignore: !no_gitignore,
+            })?;
+            if as_json {
+                println!("{}", serde_json::to_string_pretty(&res).unwrap());
+            } else {
+                for f in &res.results {
+                    if !f.diff.is_empty() {
+                        print!("{}", f.diff);
+                    }
+                }
+                eprintln!(
+                    "sympatch rename-project: {} -> {} ({} occurrences across {} files, dry_run={})",
+                    res.identifier,
+                    res.new_name,
+                    res.total_occurrences_renamed,
+                    res.results.len(),
+                    res.dry_run
+                );
+            }
+            Ok(())
+        }
     }
+}
+
+fn parse_symbol_kind(raw: &str) -> Result<SymbolKind> {
+    serde_json::from_value(serde_json::Value::String(raw.to_ascii_lowercase())).map_err(|_| {
+        SympatchError::InvalidOperation {
+            message: format!(
+                "invalid symbol kind '{raw}'; expected one of: function, method, struct, enum, trait, impl, class, interface, type_alias, const, static, var, module, macro"
+            ),
+        }
+    })
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -629,10 +773,13 @@ fn build_cli_op(
     scope: Option<String>,
     position: Option<PosArg>,
     preserve_leading: Option<bool>,
+    start_line: Option<usize>,
+    end_line: Option<usize>,
+    auto_indent: Option<bool>,
     expected_symbol_hash: Option<String>,
 ) -> Result<PatchOp> {
-    let need_content = || {
-        content.ok_or_else(|| SympatchError::InvalidOperation {
+    let need_content = |c: Option<String>| {
+        c.ok_or_else(|| SympatchError::InvalidOperation {
             message: "--content or --content-file is required for this operation".into(),
         })
     };
@@ -640,28 +787,28 @@ fn build_cli_op(
     Ok(match op {
         OpKind::ReplaceSymbol => PatchOp::ReplaceSymbol {
             symbol,
-            content: need_content()?,
+            content: need_content(content)?,
             preserve_leading,
             expected_symbol_hash,
         },
         OpKind::ReplaceBody => PatchOp::ReplaceBody {
             symbol,
-            content: need_content()?,
+            content: need_content(content)?,
             expected_symbol_hash,
         },
         OpKind::InsertBefore => PatchOp::InsertBefore {
             symbol,
-            content: need_content()?,
+            content: need_content(content)?,
             expected_symbol_hash,
         },
         OpKind::InsertAfter => PatchOp::InsertAfter {
             symbol,
-            content: need_content()?,
+            content: need_content(content)?,
             expected_symbol_hash,
         },
         OpKind::InsertInside => PatchOp::InsertInside {
             symbol,
-            content: need_content()?,
+            content: need_content(content)?,
             position: position.map(|p| match p {
                 PosArg::Top => InsertPosition::Top,
                 PosArg::Bottom => InsertPosition::Bottom,
@@ -681,7 +828,22 @@ fn build_cli_op(
             expected_symbol_hash,
         },
         OpKind::EnsureImport => PatchOp::EnsureImport {
-            import: need_content()?,
+            import: need_content(content)?,
         },
+        OpKind::CreateFile => PatchOp::CreateFile {
+            content: content.unwrap_or_default(),
+        },
+        OpKind::ReplaceLines => {
+            let sl = start_line.ok_or_else(|| SympatchError::InvalidOperation {
+                message: "--start-line is required for replace-lines".into(),
+            })?;
+            let el = end_line.unwrap_or(sl);
+            PatchOp::ReplaceLines {
+                start_line: sl,
+                end_line: el,
+                content: content.unwrap_or_default(),
+                auto_indent,
+            }
+        }
     })
 }
