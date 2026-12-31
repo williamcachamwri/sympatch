@@ -10,52 +10,55 @@ Default coding-agent tools (such as Antigravity's built-in `read_file`, `edit_fi
 
 | Area | Built-in `read_file` / `edit_file` | With `sympatch` (hook + MCP) |
 | --- | --- | --- |
-| Context cost on large files | Reads whole files or guesses line ranges | `outline` + scoped `read` cuts payload size by `69%–84%` on `700–1,600`-line files |
+| Context cost on large files | Reads whole files or guesses line ranges | Filtered `outline` (`query`/`kind`/`max_depth`) + scoped/sliced `read` cuts payload by `68.7%–84.9%` on `790–1,865`-line files |
 | Broken syntax | Writes invalid syntax to disk; caught only after a build/lint cycle | Re-parses in memory before disk writes and blocks new syntax errors |
 | Whitespace, CRLF, BOM drift | Exact-substring match fails on 1-space indent, EOL, or line-wrap drift | Auto-heals EOL, indentation, and unambiguous token-stream wrapping; keeps UTF-8 BOM |
 | Parallel agents on one file | Stale-text failures or silent last-writer-wins overwrites | BLAKE3 per-symbol CAS + file locks auto-merge disjoint edits and `ensure_import`; rejects true collisions (`SYMBOL_CONFLICT`) |
-| Renames and references | Text search/replace matches comments, strings, and substrings | AST-only `rename_symbol` and `refs` skip comments/strings and return enclosing symbol hashes |
-| Multi-file safety and undo | Sequential writes with no rollback boundary | All-or-nothing multi-file batches plus a 20-entry CAS-checked undo journal (`sympatch undo`) |
+| Renames and references | Text search/replace matches comments, strings, and substrings | `.gitignore`-aware parallel AST `refs` and cross-file atomic `rename_project` skip comments/strings and verify syntax across every file |
+| Multi-file safety and undo | Sequential writes with no rollback boundary | All-or-nothing batches (`create_file` + `replace_lines` + AST ops) plus a unified 20-entry CAS undo journal covering both MCP and guarded `edit_file`/`write_file` |
 
 Normal single-agent edits keep using native `edit_file` / `write_file` guarded by `PreToolUse`, so Antigravity keeps showing native `+x -y` diffs while gaining syntax checks and drift healing automatically.
 
 ## What it does
 
 - **20 languages and formats**: Rust, TypeScript/TSX, JavaScript/JSX, Python, Go, C, C++, Java, C#, Bash, Ruby, PHP, HTML, CSS, JSON/JSONC, TOML, YAML, and Markdown.
-- **8 structural operations**: `replace_symbol`, `replace_body`, `insert_before`, `insert_after`, `insert_inside`, `delete_symbol`, `rename_symbol` (AST identifiers only, skips comments and strings), and `ensure_import` (idempotent, language header-aware, commutative across agents).
-- **7 MCP tools**: `sympatch_outline`, `sympatch_read`, `sympatch_patch`, `sympatch_batch`, `sympatch_undo`, `sympatch_refs`, `sympatch_stats`.
+- **10 patch operations**: `replace_symbol`, `replace_body`, `insert_before`, `insert_after`, `insert_inside`, `delete_symbol`, `rename_symbol` (AST identifiers only, skips comments and strings), `ensure_import` (idempotent, header-aware, commutative across agents), `create_file` (refuses overwrite, creates parent dirs, deleted cleanly on undo), and `replace_lines` (1-indexed inclusive fallback with syntax guard and CAS `base_file_hash`).
+- **8 MCP tools**: `sympatch_outline`, `sympatch_read`, `sympatch_patch`, `sympatch_batch`, `sympatch_rename_project`, `sympatch_undo`, `sympatch_refs`, `sympatch_stats`.
+- **Filtered outlines & line-sliced reads**: filter `outline` by `query`, `kind`, or `max_depth`; slice long symbols or read raw top-level line ranges via `start_line`/`end_line` while preserving `file_hash` and full `symbol_hash`.
 - **Pre-write syntax guard**: re-parses the patched result in memory before writing; rejects edits that add new `ERROR` or `MISSING` nodes and leaves disk untouched.
 - **Concurrent CAS auto-merge**: tracks 16-hex BLAKE3 `file_hash` and per-symbol `symbol_hash`. Disjoint edits and `ensure_import` calls from parallel agents rebase and merge cleanly; edits to the same symbol return `SYMBOL_CONFLICT` with the current disk version.
-- **Atomic multi-file batches and rolling undo**: locks paths in sorted canonical order to avoid deadlocks, rolls back partial writes on I/O failure, and keeps a 20-entry CAS-checked undo journal (`sympatch undo`).
-- **Cross-file AST reference search (`sympatch refs`)**: substring pre-filter before Tree-sitter parsing; skips comments, strings, files over 512 KiB, and build folders (`.git`, `target`, `node_modules`). Every hit includes `file_hash`, `enclosing_symbol`, and `enclosing_symbol_hash`.
-- **`PreToolUse` hook (`sympatch hook pre-tool-use`)**: pairs with native `edit_file` / `write_file` tools to keep native diffs while blocking syntax errors, preserving UTF-8 BOM and CRLF/LF, and healing indentation or line-wrapping drift. Skips files > 512 KiB and minified bundles (> 8 KiB/line).
+- **Atomic multi-file batches & unified Hook+MCP undo**: locks paths in sorted canonical order to avoid deadlocks, rolls back modified or newly created files on I/O failure, and keeps a 20-entry CAS-checked undo journal (`sympatch undo`) covering MCP patches, batches, cross-file renames, and `PreToolUse`-guarded `edit_file`/`write_file` edits.
+- **`.gitignore`-aware parallel `refs` & cross-file `rename_project`**: walks repositories in parallel respecting `.gitignore` and skipping comments, strings, files over 512 KiB, and build folders; `rename_project` renames exact AST identifiers across an entire repo with syntax verification and one unified `undo_id`.
+- **`PreToolUse` hook (`sympatch hook pre-tool-use`)**: pairs with native `edit_file` / `write_file` tools to keep native diffs while blocking syntax errors, preserving UTF-8 BOM and CRLF/LF, healing indentation or line-wrapping drift, and recording CAS undo snapshots. Skips files > 512 KiB and minified bundles (> 8 KiB/line).
 
 ## Benchmarks
 
 Measured on Windows 10 x64 (`rustc 1.100.1`, `--release` with `opt-level = 3`, thin LTO, `strip = "symbols"`, `panic = "abort"`). Timings are the average of 20 cold CLI runs including Windows process spawn.
 
-- **Single static binary**: `20.64 MB` (`21,642,240` bytes, bundling 15 Tree-sitter grammars + `toml` + `yaml-rust2`)
-- **Test suite**: 80 tests passing (unit, regression, 20-language roundtrips, concurrency/BOM/undo hardening, CLI + MCP E2E)
+- **Single static binary**: `22.24 MB` (`23,323,136` bytes, bundling 15 Tree-sitter grammars + `toml` + `yaml-rust2` + `.gitignore` walker)
+- **Test suite**: 85 tests passing (unit, regression, 20-language roundtrips, concurrency/BOM/undo/v0.5 hardening, CLI + MCP E2E)
 
 ### Latency
 
 | Command | Workload | Avg (20 runs) |
 | --- | --- | --- |
-| `sympatch hook pre-tool-use` | `edit_file` syntax + drift check on `src/hash.rs` | `5.60 ms` |
-| `sympatch patch --op ensure-import --dry-run` | Idempotent import check + unified diff | `7.38 ms` |
-| `sympatch patch --op replace-body --dry-run` | Parse + patch + syntax re-parse + diff (`src/hash.rs`) | `7.71 ms` |
-| `sympatch outline src/patch.rs` | Index 1,615 lines (55.2 KB) | `14.09 ms` |
-| `sympatch read src/patch.rs do_ensure_import` | Scoped read of one symbol with hashes | `14.29 ms` |
-| `sympatch refs src strip_utf8_bom --json` | Scan 16 files, parse 5, return 11 AST hits | `49.87 ms` |
+| `sympatch hook pre-tool-use` | `edit_file` syntax + drift + undo check on `src/hash.rs` | `6.64 ms` |
+| `sympatch patch --op ensure-import --dry-run` | Idempotent import check + unified diff | `7.56 ms` |
+| `sympatch patch --op replace-body --dry-run` | Parse + patch + syntax re-parse + diff (`src/hash.rs`) | `8.07 ms` |
+| `sympatch outline src/patch.rs --query ensure` | Filtered outline on 1,865 lines (63.2 KB) | `15.24 ms` |
+| `sympatch read src/patch.rs do_ensure_import` | Scoped read of one symbol with hashes | `16.63 ms` |
+| `sympatch outline src/patch.rs` | Full outline on 1,865 lines (63.2 KB) | `17.69 ms` |
+| `sympatch refs src strip_utf8_bom --json` | Parallel `.gitignore` scan of 16 files, 5 parsed, 12 AST hits | `26.52 ms` |
+| `sympatch rename-project src ... --dry-run` | Parallel scan + syntax check + unified diffs across 5 files | `60.18 ms` |
 
 ### Context size reduction (`outline` + scoped `read` vs full file)
 
 | File | Full file | `outline` + `read` (1 symbol) | Reduction |
 | --- | --- | --- | --- |
-| `src/patch.rs` (`do_ensure_import`, 1,615 lines) | `55,241 B` | `8,716 B` (`6,353 + 2,363`) | `84.2%` |
-| `src/lang/code.rs` (`collect_python`, 793 lines) | `30,739 B` | `4,863 B` (`2,317 + 2,546`) | `84.2%` |
-| `src/merge.rs` (`patch_file`, 729 lines) | `25,762 B` | `4,254 B` (`3,185 + 1,069`) | `83.5%` |
-| `src/hook.rs` (`evaluate_edit_file`, 1,263 lines) | `42,126 B` | `13,073 B` (`6,781 + 6,292`) | `69.0%` |
+| `src/patch.rs` (`do_ensure_import`, 1,865 lines) | `63,163 B` | `9,530 B` (`7,167 + 2,363`) | `84.9%` |
+| `src/lang/code.rs` (`collect_python`, 793 lines) | `30,739 B` | `4,878 B` (`2,332 + 2,546`) | `84.1%` |
+| `src/merge.rs` (`patch_file`, 918 lines) | `31,898 B` | `5,408 B` (`4,205 + 1,203`) | `83.0%` |
+| `src/hook.rs` (`evaluate_edit_file`, 1,336 lines) | `44,655 B` | `13,963 B` (`7,073 + 6,890`) | `68.7%` |
 
 ## Setup
 
@@ -124,14 +127,22 @@ Telemetry (`sympatch stats`) and the 20-entry undo journal (`sympatch undo`) def
 ## Quick usage
 
 ```bash
-# Symbol outline with file_hash and per-symbol hashes
-sympatch outline src/patch.rs
+# Symbol outline (optionally filtered by query, kind, or depth)
+sympatch outline src/patch.rs --max-depth 0 --query ensure
 
-# Read only the symbols you need
+# Read specific symbols (or slice long functions / raw line ranges)
 sympatch read src/patch.rs do_ensure_import --json
+sympatch read src/patch.rs --start-line 1 --end-line 25
 
-# Find exact AST identifier references across a repo
+# Find exact AST identifier references across a repo (parallel, .gitignore-aware)
 sympatch refs src strip_utf8_bom
+
+# Atomically rename an AST identifier across a repo with one unified undo
+sympatch rename-project src old_name new_name --dry-run
+
+# Create a new file or replace a line range with syntax verification
+sympatch patch src/new_mod.rs --op create-file --content 'pub fn ok() -> bool { true }'
+sympatch patch src/lib.rs --op replace-lines --start-line 1 --end-line 1 --content '// header'
 
 # Patch a function body with dry-run diff preview
 sympatch patch src/hash.rs --op replace-body --symbol file_hash \
@@ -140,7 +151,7 @@ sympatch patch src/hash.rs --op replace-body --symbol file_hash \
 # Idempotently add an import
 sympatch patch src/lib.rs --op ensure-import --content 'use std::sync::Arc;'
 
-# Inspect or roll back recent transactions
+# Inspect or roll back recent transactions (MCP + guarded edit_file/write_file)
 sympatch undo --list
 sympatch undo --dry-run
 sympatch undo
