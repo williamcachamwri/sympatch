@@ -8,6 +8,7 @@ use tempfile::TempDir;
 fn cmd_no_stats() -> Command {
     let mut c = Command::new(env!("CARGO_BIN_EXE_sympatch"));
     c.env("SYMPATCH_DISABLE_STATS", "1");
+    c.env("SYMPATCH_DISABLE_HISTORY", "1");
     c
 }
 
@@ -15,6 +16,7 @@ fn cmd_with_stats(stats_path: &str) -> Command {
     let mut c = Command::new(env!("CARGO_BIN_EXE_sympatch"));
     c.env_remove("SYMPATCH_DISABLE_STATS");
     c.env("SYMPATCH_STATS_PATH", stats_path);
+    c.env("SYMPATCH_DISABLE_HISTORY", "1");
     c
 }
 
@@ -252,7 +254,7 @@ fn mcp_stdio_subprocess_full_protocol_and_conflict_flow() {
     assert_eq!(resps.len(), 10);
     assert_eq!(resps[0]["result"]["serverInfo"]["name"], "sympatch");
     assert_eq!(resps[1]["result"], json!({}));
-    assert_eq!(resps[2]["result"]["tools"].as_array().unwrap().len(), 5);
+    assert_eq!(resps[2]["result"]["tools"].as_array().unwrap().len(), 7);
 
     // Read returned both symbols
     let read_payload: Value =
@@ -596,4 +598,108 @@ fn cli_and_mcp_stats_record_real_telemetry_and_reset() {
         serde_json::from_str(lines[1]["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
     assert_eq!(after_reset["stats"]["hook_healed_tokens"], 0);
     assert_eq!(after_reset["stats"]["outline_calls"], 0);
+}
+
+#[test]
+fn cli_and_mcp_ensure_import_undo_and_refs_end_to_end() {
+    let dir = TempDir::new().unwrap();
+    let hist_dir = dir.path().join("history");
+    let src_dir = dir.path().join("src");
+    fs::create_dir_all(&src_dir).unwrap();
+    let f1 = src_dir.join("lib.rs");
+    let f2 = src_dir.join("caller.rs");
+    let orig_f1 = "pub fn target_fn(x: i32) -> i32 {\n    x + 1\n}\n";
+    fs::write(&f1, orig_f1).unwrap();
+    fs::write(
+        &f2,
+        "// target_fn in comment\npub fn run() -> i32 {\n    target_fn(5)\n}\n",
+    )
+    .unwrap();
+
+    // 1. CLI ensure-import records undo history
+    let out = Command::new(env!("CARGO_BIN_EXE_sympatch"))
+        .env("SYMPATCH_DISABLE_STATS", "1")
+        .env_remove("SYMPATCH_DISABLE_HISTORY")
+        .env("SYMPATCH_HISTORY_DIR", hist_dir.to_str().unwrap())
+        .args([
+            "patch",
+            f1.to_str().unwrap(),
+            "--op",
+            "ensure-import",
+            "--content",
+            "use std::sync::Arc;",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let patch_res: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert!(patch_res["undo_id"].as_str().is_some());
+    assert!(
+        fs::read_to_string(&f1)
+            .unwrap()
+            .contains("use std::sync::Arc;")
+    );
+
+    // 2. CLI refs finds exact AST hits (skips comment)
+    let out = Command::new(env!("CARGO_BIN_EXE_sympatch"))
+        .env("SYMPATCH_DISABLE_STATS", "1")
+        .env("SYMPATCH_DISABLE_HISTORY", "1")
+        .args(["refs", src_dir.to_str().unwrap(), "target_fn", "--json"])
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    let refs_json: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(refs_json["total_hits"], 2);
+
+    // 3. MCP sympatch_undo --list and revert + sympatch_refs
+    let msgs = [
+        json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"sympatch_undo","arguments":{"list":true}}}).to_string(),
+        json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"sympatch_undo","arguments":{}}}).to_string(),
+        json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"sympatch_refs","arguments":{"path":src_dir.to_str().unwrap(),"identifier":"target_fn"}}}).to_string(),
+    ]
+    .join("\n")
+        + "\n";
+
+    let mut child = Command::new(env!("CARGO_BIN_EXE_sympatch"))
+        .env("SYMPATCH_DISABLE_STATS", "1")
+        .env_remove("SYMPATCH_DISABLE_HISTORY")
+        .env("SYMPATCH_HISTORY_DIR", hist_dir.to_str().unwrap())
+        .arg("mcp")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .as_mut()
+        .unwrap()
+        .write_all(msgs.as_bytes())
+        .unwrap();
+    drop(child.stdin.take());
+    let out = child.wait_with_output().unwrap();
+    assert!(out.status.success());
+    let resps: Vec<Value> = String::from_utf8(out.stdout)
+        .unwrap()
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert_eq!(resps.len(), 3);
+
+    let list_val: Value =
+        serde_json::from_str(resps[0]["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(list_val["entries"].as_array().unwrap().len(), 1);
+
+    let undo_val: Value =
+        serde_json::from_str(resps[1]["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(undo_val["files_restored"], 1);
+    assert_eq!(fs::read_to_string(&f1).unwrap(), orig_f1);
+
+    let refs_val: Value =
+        serde_json::from_str(resps[2]["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(refs_val["total_hits"], 2);
 }
