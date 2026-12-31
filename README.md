@@ -22,8 +22,17 @@ Coding agents typically edit source files by reading whole files and submitting 
 | Go | `.go` | `func`, receiver methods (`Type.Method`), `type` (`struct`, `interface`, alias), single-spec `const`/`var` |
 | C | `.c`, `.h` | functions (including pointer declarators), `struct`, `enum`, `typedef`, `#define` function macros |
 | C++ | `.cpp`, `.cc`, `.cxx`, `.hpp`, `.hh`, `.hxx` | namespaces, `template` declarations, `class`/`struct` & methods, out-of-line `Class::method`, `enum`, `typedef`, macros |
+| Java | `.java` | `class`, `interface`, `enum`, `record`, `@interface`, methods, constructors (with Javadoc) |
+| C# | `.cs` | `namespace` (braced & file-scoped), `class`, `struct`, `record`, `interface`, `enum`, methods, constructors, properties |
+| Bash / Shell | `.sh`, `.bash`, `.zsh` | `fn() { ... }` and `function fn { ... }` with `#` doc comments and shell syntax validation |
+| Ruby | `.rb`, `.rake`, `.gemspec` | `module`, `class`, `def`, `def self.method` (`end`-delimited bodies) |
+| PHP | `.php`, `.phtml` | `namespace`, `class`, `interface`, `trait`, `enum`, functions, methods |
+| HTML | `.html`, `.htm` | landmark tags (`head`, `body`, `header`, `nav`, `main`, `footer`, `template`), `<script>`, `<style>`, any `#id` element (`div#app`, `section#hero`) |
+| CSS | `.css` | rule sets (`.card`, `#app`, `:root`), `@media`, `@supports`, `@keyframes`, `@layer` |
 | JSON | `.json` | top-level keys & object sections (with JSONC comment safety for `tsconfig*.json`, `plugin.json`, VS Code settings) |
 | TOML | `.toml` | `[table]` and `[[array_table]]` sections with spec-compliant TOML syntax validation |
+| YAML | `.yaml`, `.yml` | top-level mapping keys (multi-doc & block-scalar aware) with YAML 1.2 validation and Helm/Jinja template safety |
+| Markdown | `.md`, `.markdown` | hierarchical ATX headings (`Parent > Child`, ignoring `#` inside fenced code blocks) with no false prose syntax rejections |
 
 ## Operations
 
@@ -151,8 +160,8 @@ Measured on Windows 10 x64 (`rustc 1.100.1`, `--release` with thin LTO, average 
 
 ## Limitations
 
-- Only supports the five listed language families. Plain-text, config, and markup files (`.toml`, `.yaml`, `.json`, `.md`) are outside scope and should use standard text tools.
-- `rename_symbol` operates on Tree-sitter AST identifier nodes within one file or symbol scope; it does not perform cross-file semantic/type resolution like an LSP server.
+- Supports 20 language and document formats listed above. Other formats pass through native text tools untouched.
+- `rename_symbol` operates on Tree-sitter AST identifier nodes within one file or symbol scope (for Tree-sitter languages); it does not perform cross-file semantic/type resolution like an LSP server.
 - Files that already contain syntax errors before patching are permitted as long as the patch does not increase the error count.
 
 ## License
