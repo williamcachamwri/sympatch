@@ -514,6 +514,7 @@ fn concurrent_agents_ensure_import_and_edit_disjoint_symbols_auto_merge() {
                 base_symbol_hashes: BTreeMap::new(),
                 dry_run: false,
                 allow_syntax_errors: false,
+                idempotency_key: None,
             })
         }));
     }
@@ -564,6 +565,7 @@ fn undo_ring_pruning_dry_run_and_multi_file_atomic_restore() {
                     before_hash: hash::file_hash(o1),
                     after_hash: hash::file_hash(n1),
                     before_content: o1.into(),
+                    after_content: Some(n1.into()),
                     existed_before: true,
                 },
                 UndoFileSnapshot {
@@ -571,6 +573,7 @@ fn undo_ring_pruning_dry_run_and_multi_file_atomic_restore() {
                     before_hash: hash::file_hash(o2),
                     after_hash: hash::file_hash(n2),
                     before_content: o2.into(),
+                    after_content: Some(n2.into()),
                     existed_before: true,
                 },
             ],
@@ -642,9 +645,11 @@ fn cross_file_ast_refs_multi_language_and_truncation() {
         Some("Auth.login")
     );
 
-    // Truncation limit honored cleanly
+    // Truncation limit honored cleanly while total_hits stays accurate!
     let limited = find_references(dir.path(), "issueToken", Some(2)).unwrap();
-    assert_eq!(limited.total_hits, 2);
+    assert_eq!(limited.total_hits, 3);
+    assert_eq!(limited.returned_hits, 2);
+    assert_eq!(limited.hits.len(), 2);
     assert!(limited.truncated);
 
     // Single-file path + UTF-8 BOM file resolves enclosing symbol accurately

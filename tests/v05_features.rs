@@ -138,6 +138,7 @@ fn create_file_and_replace_lines_work_atomically_in_batches_with_syntax_cas_and_
                 base_symbol_hashes: BTreeMap::new(),
                 dry_run: false,
                 allow_syntax_errors: false,
+                idempotency_key: None,
             },
             FilePatchRequest {
                 path: new_mod.clone(),
@@ -148,10 +149,12 @@ fn create_file_and_replace_lines_work_atomically_in_batches_with_syntax_cas_and_
                 base_symbol_hashes: BTreeMap::new(),
                 dry_run: false,
                 allow_syntax_errors: false,
+                idempotency_key: None,
             },
         ],
         dry_run: false,
         allow_syntax_errors: false,
+        idempotency_key: None,
     })
     .unwrap_err();
     assert!(matches!(
@@ -186,6 +189,7 @@ fn create_file_and_replace_lines_work_atomically_in_batches_with_syntax_cas_and_
                 base_symbol_hashes: BTreeMap::new(),
                 dry_run: false,
                 allow_syntax_errors: false,
+                idempotency_key: None,
             },
             FilePatchRequest {
                 path: new_mod.clone(),
@@ -201,10 +205,12 @@ fn create_file_and_replace_lines_work_atomically_in_batches_with_syntax_cas_and_
                 base_symbol_hashes: BTreeMap::new(),
                 dry_run: false,
                 allow_syntax_errors: false,
+                idempotency_key: None,
             },
         ],
         dry_run: false,
         allow_syntax_errors: false,
+        idempotency_key: None,
     })
     .unwrap();
     assert_eq!(ok_batch.files_modified, 2);
@@ -230,6 +236,7 @@ fn create_file_and_replace_lines_work_atomically_in_batches_with_syntax_cas_and_
         base_symbol_hashes: BTreeMap::new(),
         dry_run: false,
         allow_syntax_errors: false,
+        idempotency_key: None,
     })
     .unwrap_err();
     assert!(matches!(dup_err, SympatchError::InvalidOperation { .. }));
@@ -247,6 +254,7 @@ fn create_file_and_replace_lines_work_atomically_in_batches_with_syntax_cas_and_
         base_symbol_hashes: BTreeMap::new(),
         dry_run: false,
         allow_syntax_errors: false,
+        idempotency_key: None,
     })
     .unwrap_err();
     assert!(matches!(stale_err, SympatchError::StaleFile { .. }));
@@ -276,6 +284,7 @@ fn create_file_and_replace_lines_work_atomically_in_batches_with_syntax_cas_and_
                 before_hash: hash::file_hash(&orig_lib),
                 after_hash: hash::file_hash(&updated_lib),
                 before_content: orig_lib.clone(),
+                after_content: Some(updated_lib.clone()),
                 existed_before: true,
             },
             sympatch::history::UndoFileSnapshot {
@@ -283,6 +292,7 @@ fn create_file_and_replace_lines_work_atomically_in_batches_with_syntax_cas_and_
                 before_hash: hash::file_hash(""),
                 after_hash: hash::file_hash(&created_txt),
                 before_content: String::new(),
+                after_content: Some(created_txt.clone()),
                 existed_before: false,
             },
         ],

@@ -64,6 +64,7 @@ volumes:
         base_symbol_hashes: BTreeMap::new(),
         dry_run: false,
         allow_syntax_errors: false,
+        idempotency_key: None,
     })
     .unwrap();
 
@@ -79,6 +80,7 @@ volumes:
         base_symbol_hashes: BTreeMap::new(),
         dry_run: false,
         allow_syntax_errors: false,
+        idempotency_key: None,
     })
     .unwrap();
     assert!(res_b.merged_concurrently);
@@ -248,6 +250,7 @@ Run `sympatch outline`.
         base_symbol_hashes: BTreeMap::new(),
         dry_run: false,
         allow_syntax_errors: false,
+        idempotency_key: None,
     })
     .unwrap();
 
@@ -263,6 +266,7 @@ Run `sympatch outline`.
         base_symbol_hashes: BTreeMap::new(),
         dry_run: false,
         allow_syntax_errors: false,
+        idempotency_key: None,
     })
     .unwrap();
     assert!(res_u.merged_concurrently);
