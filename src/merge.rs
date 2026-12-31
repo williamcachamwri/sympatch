@@ -1,1 +1,689 @@
-// Multi-agent CAS concurrency and atomic batch transactions.
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::fs::{self, File, OpenOptions};
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::thread;
+use std::time::Duration;
+
+use serde::{Deserialize, Serialize};
+
+use crate::error::{Result, SympatchError};
+use crate::hash;
+use crate::lang::{Language, Outline, index_source, resolve_symbol};
+use crate::patch::{
+    PatchOp, PatchOptions, PatchOutcome, SymbolReadResult, apply_ops_in_memory, read_symbol,
+};
+
+static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+fn process_lock_table() -> &'static Mutex<HashMap<PathBuf, Arc<Mutex<()>>>> {
+    static TABLE: OnceLock<Mutex<HashMap<PathBuf, Arc<Mutex<()>>>>> = OnceLock::new();
+    TABLE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// Acquire deterministic in-process + OS-level exclusive advisory locks for `paths`,
+/// sorted by canonical path so concurrent multi-file batches cannot deadlock.
+fn with_path_locks<T>(paths: &[PathBuf], f: impl FnOnce() -> Result<T>) -> Result<T> {
+    let mut canonical: Vec<PathBuf> = paths
+        .iter()
+        .map(|p| fs::canonicalize(p).unwrap_or_else(|_| p.clone()))
+        .collect();
+    canonical.sort();
+    canonical.dedup();
+
+    let lock_dir = std::env::temp_dir().join("sympatch-locks");
+    fs::create_dir_all(&lock_dir).map_err(|source| SympatchError::Io {
+        path: lock_dir.display().to_string(),
+        source,
+    })?;
+
+    // 1) Collect Arc<Mutex<()>> in sorted canonical order.
+    let mutexes: Vec<Arc<Mutex<()>>> = {
+        let mut table = process_lock_table()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        canonical
+            .iter()
+            .map(|c| {
+                table
+                    .entry(c.clone())
+                    .or_insert_with(|| Arc::new(Mutex::new(())))
+                    .clone()
+            })
+            .collect()
+    };
+
+    // 2) Lock all in-process mutexes in deterministic order.
+    let _in_proc_guards: Vec<_> = mutexes
+        .iter()
+        .map(|m| m.lock().unwrap_or_else(|e| e.into_inner()))
+        .collect();
+
+    // 3) Lock all OS-level advisory lock files in the same deterministic order.
+    let mut _os_locks: Vec<File> = Vec::with_capacity(canonical.len());
+    for canon in &canonical {
+        let key = hash::path_lock_key(&canon.to_string_lossy());
+        let lock_path = lock_dir.join(format!("{key}.lock"));
+        let lock_file = OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .truncate(false)
+            .open(&lock_path)
+            .map_err(|source| SympatchError::Io {
+                path: lock_path.display().to_string(),
+                source,
+            })?;
+        lock_file.lock().map_err(|source| SympatchError::Io {
+            path: lock_path.display().to_string(),
+            source,
+        })?;
+        _os_locks.push(lock_file);
+    }
+
+    let result = f();
+
+    for lock_file in &_os_locks {
+        let _ = lock_file.unlock();
+    }
+    result
+}
+
+/// Atomically write `content` to `target` by writing to a sibling temp file,
+/// syncing to disk, closing the handle, and renaming over `target`.
+fn atomic_write_file(target: &Path, content: &str) -> Result<()> {
+    let parent = target.parent().unwrap_or_else(|| Path::new("."));
+    let pid = std::process::id();
+    let seq = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let tmp_path = parent.join(format!(".sympatch.{pid}.{seq}.tmp"));
+
+    let write_res = (|| -> std::io::Result<()> {
+        let mut f = OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .open(&tmp_path)?;
+        f.write_all(content.as_bytes())?;
+        f.flush()?;
+        f.sync_all()?;
+        Ok(())
+    })();
+
+    if let Err(source) = write_res {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(SympatchError::Io {
+            path: tmp_path.display().to_string(),
+            source,
+        });
+    }
+
+    // Retry briefly on Windows in case a transient scanner/indexer holds a read handle.
+    let mut last_err = None;
+    for attempt in 0..8 {
+        match fs::rename(&tmp_path, target) {
+            Ok(()) => return Ok(()),
+            Err(e) if attempt < 7 => {
+                last_err = Some(e);
+                thread::sleep(Duration::from_millis(5 * (attempt as u64 + 1)));
+            }
+            Err(e) => {
+                last_err = Some(e);
+            }
+        }
+    }
+
+    let _ = fs::remove_file(&tmp_path);
+    Err(SympatchError::Io {
+        path: target.display().to_string(),
+        source: last_err.unwrap_or_else(|| std::io::Error::other("atomic rename failed")),
+    })
+}
+
+fn read_text_file(path: &Path) -> Result<String> {
+    fs::read_to_string(path).map_err(|source| SympatchError::Io {
+        path: path.display().to_string(),
+        source,
+    })
+}
+
+fn detect_language(path: &Path) -> Result<Language> {
+    Language::from_path(path).ok_or_else(|| SympatchError::UnsupportedLanguage {
+        path: path.display().to_string(),
+    })
+}
+
+/// Produce a compact structural symbol outline for a file on disk.
+pub fn outline_file(path: &Path) -> Result<Outline> {
+    let lang = detect_language(path)?;
+    let source = read_text_file(path)?;
+    index_source(&source, lang, &path.display().to_string())
+}
+
+/// Read one target symbol from a file on disk with its hashes and line range.
+pub fn read_symbol_from_file(
+    path: &Path,
+    symbol_query: &str,
+    include_leading: bool,
+) -> Result<SymbolReadResult> {
+    let lang = detect_language(path)?;
+    let source = read_text_file(path)?;
+    read_symbol(
+        &source,
+        lang,
+        &path.display().to_string(),
+        symbol_query,
+        include_leading,
+    )
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FilePatchRequest {
+    pub path: PathBuf,
+    pub ops: Vec<PatchOp>,
+    #[serde(default)]
+    pub base_file_hash: Option<String>,
+    #[serde(default)]
+    pub base_symbol_hashes: BTreeMap<String, String>,
+    #[serde(default)]
+    pub dry_run: bool,
+    #[serde(default)]
+    pub allow_syntax_errors: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FilePatchResult {
+    pub path: String,
+    pub language: Language,
+    pub before_file_hash: String,
+    pub after_file_hash: String,
+    pub ops_applied: usize,
+    pub changed: bool,
+    pub dry_run: bool,
+    pub merged_concurrently: bool,
+    pub syntax_valid: bool,
+    pub diff: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BatchPatchRequest {
+    pub files: Vec<FilePatchRequest>,
+    #[serde(default)]
+    pub dry_run: bool,
+    #[serde(default)]
+    pub allow_syntax_errors: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BatchPatchResult {
+    pub dry_run: bool,
+    pub files_modified: usize,
+    pub files_merged_concurrently: usize,
+    pub results: Vec<FilePatchResult>,
+}
+
+struct PlannedFileWrite {
+    path: PathBuf,
+    original_source: String,
+    outcome: PatchOutcome,
+    merged_concurrently: bool,
+    dry_run: bool,
+}
+
+/// Apply a structural patch to a single file with OS locking, symbol-level CAS auto-merge,
+/// Tree-sitter syntax verification, and atomic file replacement.
+pub fn patch_file(req: &FilePatchRequest) -> Result<FilePatchResult> {
+    let paths = vec![req.path.clone()];
+    with_path_locks(&paths, || {
+        let planned = plan_file_patch(req, req.dry_run, req.allow_syntax_errors)?;
+        if !planned.dry_run && planned.outcome.changed {
+            atomic_write_file(&planned.path, &planned.outcome.patched_source)?;
+        }
+        Ok(to_file_result(planned))
+    })
+}
+
+/// Atomically apply structural patches across multiple files.
+///
+/// Locks all files in deterministic canonical path order (deadlock-free), validates every
+/// merge check and Tree-sitter syntax tree in memory before touching disk, and rolls back
+/// all written files if any I/O failure occurs during commit.
+pub fn patch_batch(req: &BatchPatchRequest) -> Result<BatchPatchResult> {
+    if req.files.is_empty() {
+        return Err(SympatchError::InvalidOperation {
+            message: "batch patch must contain at least one file".into(),
+        });
+    }
+
+    // Reject duplicate target files within the same batch so semantics are unambiguous.
+    let mut seen_canon: HashSet<PathBuf> = HashSet::new();
+    let mut lock_targets: Vec<PathBuf> = Vec::with_capacity(req.files.len());
+    for f in &req.files {
+        let canon = fs::canonicalize(&f.path).unwrap_or_else(|_| f.path.clone());
+        if !seen_canon.insert(canon.clone()) {
+            return Err(SympatchError::InvalidOperation {
+                message: format!(
+                    "duplicate file '{}' in batch; combine operations for the same file into one entry",
+                    f.path.display()
+                ),
+            });
+        }
+        lock_targets.push(f.path.clone());
+    }
+
+    with_path_locks(&lock_targets, || {
+        // Phase 1: Plan & verify EVERY file completely in memory.
+        let mut plans: Vec<PlannedFileWrite> = Vec::with_capacity(req.files.len());
+        for file_req in &req.files {
+            let effective_dry_run = req.dry_run || file_req.dry_run;
+            let effective_allow_syntax = req.allow_syntax_errors || file_req.allow_syntax_errors;
+            plans.push(plan_file_patch(
+                file_req,
+                effective_dry_run,
+                effective_allow_syntax,
+            )?);
+        }
+
+        // Phase 2: Commit atomically with rollback on mid-batch I/O error.
+        let mut written_indices: Vec<usize> = Vec::new();
+        for (idx, plan) in plans.iter().enumerate() {
+            if !plan.dry_run && plan.outcome.changed {
+                if let Err(err) = atomic_write_file(&plan.path, &plan.outcome.patched_source) {
+                    // Roll back every previously written file from original snapshot.
+                    for &prev_idx in written_indices.iter().rev() {
+                        let prev = &plans[prev_idx];
+                        let _ = atomic_write_file(&prev.path, &prev.original_source);
+                    }
+                    return Err(err);
+                }
+                written_indices.push(idx);
+            }
+        }
+
+        let mut files_modified = 0usize;
+        let mut files_merged_concurrently = 0usize;
+        let mut results = Vec::with_capacity(plans.len());
+        for plan in plans {
+            if plan.outcome.changed && !plan.dry_run {
+                files_modified += 1;
+            }
+            if plan.merged_concurrently {
+                files_merged_concurrently += 1;
+            }
+            results.push(to_file_result(plan));
+        }
+
+        Ok(BatchPatchResult {
+            dry_run: req.dry_run,
+            files_modified,
+            files_merged_concurrently,
+            results,
+        })
+    })
+}
+
+fn to_file_result(plan: PlannedFileWrite) -> FilePatchResult {
+    FilePatchResult {
+        path: plan.outcome.path,
+        language: plan.outcome.language,
+        before_file_hash: plan.outcome.before_file_hash,
+        after_file_hash: plan.outcome.after_file_hash,
+        ops_applied: plan.outcome.ops_applied,
+        changed: plan.outcome.changed,
+        dry_run: plan.dry_run,
+        merged_concurrently: plan.merged_concurrently,
+        syntax_valid: plan.outcome.syntax_valid,
+        diff: plan.outcome.diff,
+    }
+}
+
+fn plan_file_patch(
+    req: &FilePatchRequest,
+    dry_run: bool,
+    allow_syntax_errors: bool,
+) -> Result<PlannedFileWrite> {
+    if req.ops.is_empty() {
+        return Err(SympatchError::InvalidOperation {
+            message: format!("no operations provided for {}", req.path.display()),
+        });
+    }
+
+    let lang = detect_language(&req.path)?;
+    let path_label = req.path.display().to_string();
+    let disk_source = read_text_file(&req.path)?;
+    let disk_file_hash = hash::file_hash(&disk_source);
+
+    let file_drifted = req
+        .base_file_hash
+        .as_deref()
+        .is_some_and(|base| base != disk_file_hash);
+
+    // Index current disk state once to validate CAS hashes against initial disk snapshot.
+    let disk_outline = index_source(&disk_source, lang, &path_label)?;
+
+    // Check CAS preconditions for every op BEFORE applying sequential ops.
+    let mut validated_symbols: HashSet<String> = HashSet::new();
+    for op in &req.ops {
+        // File-wide rename cannot safely auto-merge when another agent changed the file,
+        // because new references to the old identifier may have been added elsewhere.
+        if file_drifted && matches!(op, PatchOp::RenameSymbol { scope: None, .. }) {
+            return Err(SympatchError::StaleFile {
+                path: path_label,
+                expected_file_hash: req.base_file_hash.clone().unwrap_or_default(),
+                actual_file_hash: disk_file_hash,
+                hint: "file-wide rename cannot auto-merge across concurrent edits; re-read file or pass a symbol scope".into(),
+            });
+        }
+
+        let target = op.cas_symbol();
+        let expected_hash = op
+            .expected_symbol_hash()
+            .or_else(|| req.base_symbol_hashes.get(target).map(String::as_str));
+
+        if file_drifted && expected_hash.is_none() {
+            return Err(SympatchError::StaleFile {
+                path: path_label,
+                expected_file_hash: req.base_file_hash.clone().unwrap_or_default(),
+                actual_file_hash: disk_file_hash,
+                hint: format!(
+                    "provide expected_symbol_hash for '{target}' (from outline/read) to enable conflict-free symbol auto-merge"
+                ),
+            });
+        }
+
+        if let Some(exp) = expected_hash
+            && validated_symbols.insert(target.to_string())
+        {
+            let sym = resolve_symbol(&disk_outline.symbols, target).map_err(|_| {
+                SympatchError::SymbolConflict {
+                    path: path_label.clone(),
+                    symbol: target.to_string(),
+                    expected_hash: exp.to_string(),
+                    actual_hash: "<deleted>".to_string(),
+                    current_start_line: 0,
+                    current_end_line: 0,
+                    current_source: String::new(),
+                }
+            })?;
+
+            if sym.symbol_hash != exp {
+                return Err(SympatchError::SymbolConflict {
+                    path: path_label.clone(),
+                    symbol: sym.qualified_name.clone(),
+                    expected_hash: exp.to_string(),
+                    actual_hash: sym.symbol_hash.clone(),
+                    current_start_line: sym.start_line,
+                    current_end_line: sym.end_line,
+                    current_source: disk_source[sym.full_span.start..sym.full_span.end].to_string(),
+                });
+            }
+        }
+    }
+
+    // Strip expected_symbol_hash on ops now that initial-snapshot CAS has been verified,
+    // so multi-op sequences touching the same symbol (e.g. ReplaceBody then InsertAfter)
+    // do not trip on their own intermediate mutation.
+    let stripped_ops: Vec<PatchOp> = req.ops.iter().map(clear_op_hash).collect();
+
+    let outcome = apply_ops_in_memory(
+        &disk_source,
+        lang,
+        &path_label,
+        &stripped_ops,
+        &PatchOptions {
+            allow_syntax_errors,
+        },
+    )?;
+
+    Ok(PlannedFileWrite {
+        path: req.path.clone(),
+        original_source: disk_source,
+        outcome,
+        merged_concurrently: file_drifted,
+        dry_run,
+    })
+}
+
+fn clear_op_hash(op: &PatchOp) -> PatchOp {
+    match op.clone() {
+        PatchOp::ReplaceSymbol {
+            symbol,
+            content,
+            preserve_leading,
+            ..
+        } => PatchOp::ReplaceSymbol {
+            symbol,
+            content,
+            preserve_leading,
+            expected_symbol_hash: None,
+        },
+        PatchOp::ReplaceBody {
+            symbol, content, ..
+        } => PatchOp::ReplaceBody {
+            symbol,
+            content,
+            expected_symbol_hash: None,
+        },
+        PatchOp::InsertBefore {
+            symbol, content, ..
+        } => PatchOp::InsertBefore {
+            symbol,
+            content,
+            expected_symbol_hash: None,
+        },
+        PatchOp::InsertAfter {
+            symbol, content, ..
+        } => PatchOp::InsertAfter {
+            symbol,
+            content,
+            expected_symbol_hash: None,
+        },
+        PatchOp::InsertInside {
+            symbol,
+            content,
+            position,
+            ..
+        } => PatchOp::InsertInside {
+            symbol,
+            content,
+            position,
+            expected_symbol_hash: None,
+        },
+        PatchOp::DeleteSymbol { symbol, .. } => PatchOp::DeleteSymbol {
+            symbol,
+            expected_symbol_hash: None,
+        },
+        PatchOp::RenameSymbol {
+            symbol,
+            new_name,
+            scope,
+            ..
+        } => PatchOp::RenameSymbol {
+            symbol,
+            new_name,
+            scope,
+            expected_symbol_hash: None,
+        },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Barrier;
+    use tempfile::TempDir;
+
+    #[test]
+    fn concurrent_disjoint_symbol_edits_auto_merge_cleanly() {
+        let dir = TempDir::new().unwrap();
+        let file_path = dir.path().join("handlers.rs");
+        let mut initial = String::new();
+        for i in 0..8 {
+            initial.push_str(&format!(
+                "pub fn handler_{i}(x: i32) -> i32 {{\n    x + {i}\n}}\n\n"
+            ));
+        }
+        fs::write(&file_path, &initial).unwrap();
+
+        // All 8 agents read the SAME initial snapshot before any edit starts.
+        let initial_outline = outline_file(&file_path).unwrap();
+        let base_file_hash = initial_outline.file_hash.clone();
+        let hashes: Vec<(String, String)> = initial_outline
+            .symbols
+            .iter()
+            .map(|s| (s.qualified_name.clone(), s.symbol_hash.clone()))
+            .collect();
+
+        let barrier = Arc::new(Barrier::new(8));
+        let mut handles = Vec::new();
+        for (idx, (sym_name, sym_hash)) in hashes.into_iter().enumerate() {
+            let p = file_path.clone();
+            let b = barrier.clone();
+            let base_fh = base_file_hash.clone();
+            handles.push(thread::spawn(move || {
+                b.wait();
+                patch_file(&FilePatchRequest {
+                    path: p,
+                    ops: vec![PatchOp::ReplaceBody {
+                        symbol: sym_name,
+                        content: format!("let scaled = x * 10;\nscaled + {}", idx + 100),
+                        expected_symbol_hash: Some(sym_hash),
+                    }],
+                    base_file_hash: Some(base_fh),
+                    base_symbol_hashes: BTreeMap::new(),
+                    dry_run: false,
+                    allow_syntax_errors: false,
+                })
+            }));
+        }
+
+        let mut merged_count = 0usize;
+        for h in handles {
+            let res = h.join().unwrap().unwrap();
+            assert!(res.changed);
+            assert!(res.syntax_valid);
+            if res.merged_concurrently {
+                merged_count += 1;
+            }
+        }
+        // Exactly 7 of the 8 threads saw a drifted file hash and auto-merged cleanly!
+        assert_eq!(merged_count, 7);
+
+        let final_outline = outline_file(&file_path).unwrap();
+        assert!(final_outline.syntax_errors.is_empty());
+        assert_eq!(final_outline.symbols.len(), 8);
+
+        let final_src = fs::read_to_string(&file_path).unwrap();
+        for i in 0..8 {
+            assert!(
+                final_src.contains(&format!("scaled + {}", i + 100)),
+                "missing edit from worker {i}"
+            );
+        }
+    }
+
+    #[test]
+    fn concurrent_same_symbol_conflict_rejects_second_writer() {
+        let dir = TempDir::new().unwrap();
+        let file_path = dir.path().join("shared.rs");
+        fs::write(&file_path, "pub fn compute(x: i32) -> i32 {\n    x + 1\n}\n").unwrap();
+
+        let snap = read_symbol_from_file(&file_path, "compute", true).unwrap();
+
+        // Agent A commits first.
+        let res_a = patch_file(&FilePatchRequest {
+            path: file_path.clone(),
+            ops: vec![PatchOp::ReplaceBody {
+                symbol: "compute".into(),
+                content: "x * 2".into(),
+                expected_symbol_hash: Some(snap.symbol_hash.clone()),
+            }],
+            base_file_hash: Some(snap.file_hash.clone()),
+            base_symbol_hashes: BTreeMap::new(),
+            dry_run: false,
+            allow_syntax_errors: false,
+        })
+        .unwrap();
+        assert!(!res_a.merged_concurrently);
+
+        // Agent B submits stale edit to the SAME symbol -> deterministic SymbolConflict!
+        let err_b = patch_file(&FilePatchRequest {
+            path: file_path.clone(),
+            ops: vec![PatchOp::ReplaceBody {
+                symbol: "compute".into(),
+                content: "x * 3".into(),
+                expected_symbol_hash: Some(snap.symbol_hash),
+            }],
+            base_file_hash: Some(snap.file_hash),
+            base_symbol_hashes: BTreeMap::new(),
+            dry_run: false,
+            allow_syntax_errors: false,
+        })
+        .unwrap_err();
+
+        match err_b {
+            SympatchError::SymbolConflict {
+                symbol,
+                current_source,
+                ..
+            } => {
+                assert_eq!(symbol, "compute");
+                assert!(current_source.contains("x * 2"));
+            }
+            other => panic!("expected SymbolConflict, got {other:?}"),
+        }
+
+        // Agent A's edit remains intact.
+        let final_src = fs::read_to_string(&file_path).unwrap();
+        assert!(final_src.contains("x * 2"));
+        assert!(!final_src.contains("x * 3"));
+    }
+
+    #[test]
+    fn batch_transaction_is_atomic_on_syntax_failure() {
+        let dir = TempDir::new().unwrap();
+        let file_a = dir.path().join("a.rs");
+        let file_b = dir.path().join("b.rs");
+        let orig_a = "pub fn a() -> i32 {\n    1\n}\n";
+        let orig_b = "pub fn b() -> i32 {\n    2\n}\n";
+        fs::write(&file_a, orig_a).unwrap();
+        fs::write(&file_b, orig_b).unwrap();
+
+        let err = patch_batch(&BatchPatchRequest {
+            files: vec![
+                FilePatchRequest {
+                    path: file_a.clone(),
+                    ops: vec![PatchOp::ReplaceBody {
+                        symbol: "a".into(),
+                        content: "100".into(),
+                        expected_symbol_hash: None,
+                    }],
+                    base_file_hash: None,
+                    base_symbol_hashes: BTreeMap::new(),
+                    dry_run: false,
+                    allow_syntax_errors: false,
+                },
+                FilePatchRequest {
+                    path: file_b.clone(),
+                    ops: vec![PatchOp::ReplaceBody {
+                        symbol: "b".into(),
+                        content: "let broken = (;".into(),
+                        expected_symbol_hash: None,
+                    }],
+                    base_file_hash: None,
+                    base_symbol_hashes: BTreeMap::new(),
+                    dry_run: false,
+                    allow_syntax_errors: false,
+                },
+            ],
+            dry_run: false,
+            allow_syntax_errors: false,
+        })
+        .unwrap_err();
+
+        assert!(matches!(err, SympatchError::SyntaxErrorIntroduced { .. }));
+        // File A MUST NOT have been modified on disk!
+        assert_eq!(fs::read_to_string(&file_a).unwrap(), orig_a);
+        assert_eq!(fs::read_to_string(&file_b).unwrap(), orig_b);
+    }
+}
