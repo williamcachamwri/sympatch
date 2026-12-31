@@ -1,1 +1,1081 @@
-// Structural AST patch engine.
+use serde::{Deserialize, Serialize};
+use similar::TextDiff;
+
+use crate::error::{Result, SympatchError};
+use crate::hash;
+use crate::indent::{
+    Eol, detect_eol, detect_indent_unit, line_indent_at, line_start_offset, normalize_eol,
+    reindent_block,
+};
+use crate::lang::{
+    ByteSpan, Language, Symbol, SymbolKind, find_syntax_errors, index_source, parse_source,
+    resolve_symbol,
+};
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum InsertPosition {
+    Top,
+    #[default]
+    Bottom,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "op", rename_all = "snake_case")]
+pub enum PatchOp {
+    ReplaceSymbol {
+        symbol: String,
+        content: String,
+        #[serde(default)]
+        preserve_leading: Option<bool>,
+        #[serde(default)]
+        expected_symbol_hash: Option<String>,
+    },
+    ReplaceBody {
+        symbol: String,
+        content: String,
+        #[serde(default)]
+        expected_symbol_hash: Option<String>,
+    },
+    InsertBefore {
+        symbol: String,
+        content: String,
+        #[serde(default)]
+        expected_symbol_hash: Option<String>,
+    },
+    InsertAfter {
+        symbol: String,
+        content: String,
+        #[serde(default)]
+        expected_symbol_hash: Option<String>,
+    },
+    InsertInside {
+        symbol: String,
+        content: String,
+        #[serde(default)]
+        position: Option<InsertPosition>,
+        #[serde(default)]
+        expected_symbol_hash: Option<String>,
+    },
+    DeleteSymbol {
+        symbol: String,
+        #[serde(default)]
+        expected_symbol_hash: Option<String>,
+    },
+    RenameSymbol {
+        symbol: String,
+        new_name: String,
+        #[serde(default)]
+        scope: Option<String>,
+        #[serde(default)]
+        expected_symbol_hash: Option<String>,
+    },
+}
+
+impl PatchOp {
+    /// Returns the symbol query used for concurrency CAS validation.
+    pub fn cas_symbol(&self) -> &str {
+        match self {
+            Self::ReplaceSymbol { symbol, .. }
+            | Self::ReplaceBody { symbol, .. }
+            | Self::InsertBefore { symbol, .. }
+            | Self::InsertAfter { symbol, .. }
+            | Self::InsertInside { symbol, .. }
+            | Self::DeleteSymbol { symbol, .. } => symbol,
+            Self::RenameSymbol { symbol, scope, .. } => scope.as_deref().unwrap_or(symbol),
+        }
+    }
+
+    pub fn expected_symbol_hash(&self) -> Option<&str> {
+        match self {
+            Self::ReplaceSymbol {
+                expected_symbol_hash,
+                ..
+            }
+            | Self::ReplaceBody {
+                expected_symbol_hash,
+                ..
+            }
+            | Self::InsertBefore {
+                expected_symbol_hash,
+                ..
+            }
+            | Self::InsertAfter {
+                expected_symbol_hash,
+                ..
+            }
+            | Self::InsertInside {
+                expected_symbol_hash,
+                ..
+            }
+            | Self::DeleteSymbol {
+                expected_symbol_hash,
+                ..
+            }
+            | Self::RenameSymbol {
+                expected_symbol_hash,
+                ..
+            } => expected_symbol_hash.as_deref(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct PatchOptions {
+    /// Allow writing output even if Tree-sitter detects newly introduced syntax errors.
+    #[serde(default)]
+    pub allow_syntax_errors: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SymbolReadResult {
+    pub path: String,
+    pub language: Language,
+    pub file_hash: String,
+    pub qualified_name: String,
+    pub kind: SymbolKind,
+    pub start_line: usize,
+    pub end_line: usize,
+    pub signature: String,
+    pub symbol_hash: String,
+    pub source: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PatchOutcome {
+    pub path: String,
+    pub language: Language,
+    pub before_file_hash: String,
+    pub after_file_hash: String,
+    pub ops_applied: usize,
+    pub changed: bool,
+    pub syntax_valid: bool,
+    pub diff: String,
+    #[serde(skip_serializing)]
+    pub patched_source: String,
+}
+
+/// Read a single symbol cleanly from `source` with its hashes and line bounds.
+pub fn read_symbol(
+    source: &str,
+    lang: Language,
+    path_label: &str,
+    symbol_query: &str,
+    include_leading: bool,
+) -> Result<SymbolReadResult> {
+    let outline = index_source(source, lang, path_label)?;
+    let sym = resolve_symbol(&outline.symbols, symbol_query)?;
+    let start_byte = if include_leading {
+        sym.full_span.start
+    } else {
+        sym.span.start
+    };
+    let line_start = line_start_offset(source, start_byte);
+    let snippet_start = if source[line_start..start_byte]
+        .bytes()
+        .all(|b| b == b' ' || b == b'\t')
+    {
+        line_start
+    } else {
+        start_byte
+    };
+    let snippet = source[snippet_start..sym.full_span.end].to_string();
+
+    Ok(SymbolReadResult {
+        path: path_label.to_string(),
+        language: lang,
+        file_hash: outline.file_hash,
+        qualified_name: sym.qualified_name.clone(),
+        kind: sym.kind,
+        start_line: sym.start_line,
+        end_line: sym.end_line,
+        signature: sym.signature.clone(),
+        symbol_hash: sym.symbol_hash.clone(),
+        source: snippet,
+    })
+}
+
+/// Apply one or more AST symbol patch operations in memory, verifying Tree-sitter syntax
+/// integrity before returning the patched source and unified diff.
+pub fn apply_ops_in_memory(
+    source: &str,
+    lang: Language,
+    path_label: &str,
+    ops: &[PatchOp],
+    options: &PatchOptions,
+) -> Result<PatchOutcome> {
+    if ops.is_empty() {
+        return Err(SympatchError::InvalidOperation {
+            message: "patch must contain at least one operation".into(),
+        });
+    }
+
+    let before_tree = parse_source(source, lang, path_label)?;
+    let baseline_errors = find_syntax_errors(&before_tree, source).len();
+    let eol = detect_eol(source);
+    let indent_unit = detect_indent_unit(source);
+    let before_file_hash = hash::file_hash(source);
+
+    let mut current = source.to_string();
+    for op in ops {
+        current = apply_single_op(&current, lang, path_label, op, eol, &indent_unit)?;
+    }
+
+    let after_tree = parse_source(&current, lang, path_label)?;
+    let after_errors = find_syntax_errors(&after_tree, &current);
+    let syntax_valid = after_errors.is_empty();
+
+    if !options.allow_syntax_errors && after_errors.len() > baseline_errors {
+        return Err(SympatchError::SyntaxErrorIntroduced {
+            path: path_label.to_string(),
+            errors: after_errors,
+        });
+    }
+
+    let after_file_hash = hash::file_hash(&current);
+    let changed = current != source;
+    let diff = make_unified_diff(source, &current, path_label);
+
+    Ok(PatchOutcome {
+        path: path_label.to_string(),
+        language: lang,
+        before_file_hash,
+        after_file_hash,
+        ops_applied: ops.len(),
+        changed,
+        syntax_valid,
+        diff,
+        patched_source: current,
+    })
+}
+
+pub fn make_unified_diff(before: &str, after: &str, path_label: &str) -> String {
+    if before == after {
+        return String::new();
+    }
+    TextDiff::from_lines(before, after)
+        .unified_diff()
+        .context_radius(3)
+        .header(&format!("a/{path_label}"), &format!("b/{path_label}"))
+        .to_string()
+}
+
+fn apply_single_op(
+    source: &str,
+    lang: Language,
+    path_label: &str,
+    op: &PatchOp,
+    eol: Eol,
+    indent_unit: &str,
+) -> Result<String> {
+    let outline = index_source(source, lang, path_label)?;
+
+    match op {
+        PatchOp::ReplaceSymbol {
+            symbol,
+            content,
+            preserve_leading,
+            expected_symbol_hash,
+        } => {
+            let sym = resolve_symbol(&outline.symbols, symbol)?;
+            verify_expected_hash(path_label, sym, source, expected_symbol_hash.as_deref())?;
+            Ok(do_replace_symbol(
+                source,
+                sym,
+                content,
+                *preserve_leading,
+                eol,
+            ))
+        }
+        PatchOp::ReplaceBody {
+            symbol,
+            content,
+            expected_symbol_hash,
+        } => {
+            let sym = resolve_symbol(&outline.symbols, symbol)?;
+            verify_expected_hash(path_label, sym, source, expected_symbol_hash.as_deref())?;
+            do_replace_body(source, lang, sym, content, eol, indent_unit)
+        }
+        PatchOp::InsertBefore {
+            symbol,
+            content,
+            expected_symbol_hash,
+        } => {
+            let sym = resolve_symbol(&outline.symbols, symbol)?;
+            verify_expected_hash(path_label, sym, source, expected_symbol_hash.as_deref())?;
+            Ok(do_insert_before(source, sym, content, eol))
+        }
+        PatchOp::InsertAfter {
+            symbol,
+            content,
+            expected_symbol_hash,
+        } => {
+            let sym = resolve_symbol(&outline.symbols, symbol)?;
+            verify_expected_hash(path_label, sym, source, expected_symbol_hash.as_deref())?;
+            Ok(do_insert_after(source, sym, content, eol))
+        }
+        PatchOp::InsertInside {
+            symbol,
+            content,
+            position,
+            expected_symbol_hash,
+        } => {
+            let sym = resolve_symbol(&outline.symbols, symbol)?;
+            verify_expected_hash(path_label, sym, source, expected_symbol_hash.as_deref())?;
+            do_insert_inside(
+                source,
+                lang,
+                sym,
+                content,
+                position.unwrap_or_default(),
+                eol,
+                indent_unit,
+            )
+        }
+        PatchOp::DeleteSymbol {
+            symbol,
+            expected_symbol_hash,
+        } => {
+            let sym = resolve_symbol(&outline.symbols, symbol)?;
+            verify_expected_hash(path_label, sym, source, expected_symbol_hash.as_deref())?;
+            Ok(do_delete_symbol(source, sym, eol))
+        }
+        PatchOp::RenameSymbol {
+            symbol,
+            new_name,
+            scope,
+            expected_symbol_hash,
+        } => do_rename_symbol(
+            source,
+            lang,
+            path_label,
+            &outline.symbols,
+            symbol,
+            new_name,
+            scope.as_deref(),
+            expected_symbol_hash.as_deref(),
+        ),
+    }
+}
+
+fn verify_expected_hash(
+    path_label: &str,
+    sym: &Symbol,
+    source: &str,
+    expected: Option<&str>,
+) -> Result<()> {
+    if let Some(exp) = expected
+        && sym.symbol_hash != exp
+    {
+        return Err(SympatchError::SymbolConflict {
+            path: path_label.to_string(),
+            symbol: sym.qualified_name.clone(),
+            expected_hash: exp.to_string(),
+            actual_hash: sym.symbol_hash.clone(),
+            current_start_line: sym.start_line,
+            current_end_line: sym.end_line,
+            current_source: source[sym.full_span.start..sym.full_span.end].to_string(),
+        });
+    }
+    Ok(())
+}
+
+fn starts_with_leading_metadata(content: &str) -> bool {
+    let trimmed = content.trim_start();
+    trimmed.starts_with("///")
+        || trimmed.starts_with("/**")
+        || trimmed.starts_with("#[")
+        || trimmed.starts_with('@')
+        || trimmed.starts_with("//")
+}
+
+fn trim_outer_blank_lines(text: &str) -> &str {
+    let mut s = text;
+    while let Some(rest) = s.strip_prefix("\r\n") {
+        s = rest;
+    }
+    while let Some(rest) = s.strip_prefix('\n') {
+        s = rest;
+    }
+    while let Some(rest) = s.strip_suffix("\r\n") {
+        s = rest;
+    }
+    while let Some(rest) = s.strip_suffix('\n') {
+        s = rest;
+    }
+    s
+}
+
+fn do_replace_symbol(
+    source: &str,
+    sym: &Symbol,
+    content: &str,
+    preserve_leading: Option<bool>,
+    eol: Eol,
+) -> String {
+    let replace_full = match preserve_leading {
+        Some(true) => false,
+        Some(false) => true,
+        None => sym.full_span.start == sym.span.start || starts_with_leading_metadata(content),
+    };
+
+    let target_start = if replace_full {
+        sym.full_span.start
+    } else {
+        sym.span.start
+    };
+    let target_end = sym.full_span.end;
+
+    let cleaned = trim_outer_blank_lines(content);
+    let line_start = line_start_offset(source, target_start);
+    let only_ws_before = source[line_start..target_start]
+        .bytes()
+        .all(|b| b == b' ' || b == b'\t');
+
+    if only_ws_before {
+        let indent = &source[line_start..target_start];
+        let reindented = reindent_block(cleaned, indent);
+        let normalized = normalize_eol(&reindented, eol);
+        let mut out = String::with_capacity(source.len() + normalized.len());
+        out.push_str(&source[..line_start]);
+        out.push_str(&normalized);
+        out.push_str(&source[target_end..]);
+        out
+    } else {
+        let normalized = normalize_eol(cleaned.trim(), eol);
+        let mut out = String::with_capacity(source.len() + normalized.len());
+        out.push_str(&source[..target_start]);
+        out.push_str(&normalized);
+        out.push_str(&source[target_end..]);
+        out
+    }
+}
+
+fn do_replace_body(
+    source: &str,
+    lang: Language,
+    sym: &Symbol,
+    content: &str,
+    eol: Eol,
+    indent_unit: &str,
+) -> Result<String> {
+    let body_span = sym.body_span.ok_or_else(|| SympatchError::InvalidOperation {
+        message: format!(
+            "symbol '{}' ({}) has no replaceable body block",
+            sym.qualified_name,
+            sym.kind.as_str()
+        ),
+    })?;
+
+    let owner_indent = line_indent_at(source, sym.span.start);
+    let inner_indent = format!("{owner_indent}{indent_unit}");
+
+    if lang.uses_braces() {
+        let trimmed = content.trim();
+        let replacement = if trimmed.starts_with('{') && trimmed.ends_with('}') {
+            let inner = &trimmed[1..trimmed.len() - 1];
+            if inner.trim().is_empty() {
+                "{}".to_string()
+            } else if !trimmed.contains('\n') && !trimmed.contains('\r') {
+                trimmed.to_string()
+            } else {
+                let inner_clean = trim_outer_blank_lines(inner);
+                let reindented = reindent_block(inner_clean, &inner_indent);
+                format!("{{\n{reindented}\n{owner_indent}}}")
+            }
+        } else if trimmed.is_empty() {
+            "{}".to_string()
+        } else {
+            let inner_clean = trim_outer_blank_lines(content);
+            let reindented = reindent_block(inner_clean, &inner_indent);
+            format!("{{\n{reindented}\n{owner_indent}}}")
+        };
+
+        let normalized = normalize_eol(&replacement, eol);
+        let mut out = String::with_capacity(source.len() + normalized.len());
+        out.push_str(&source[..body_span.start]);
+        out.push_str(&normalized);
+        out.push_str(&source[body_span.end..]);
+        Ok(out)
+    } else {
+        // Python indented block
+        let cleaned = trim_outer_blank_lines(content);
+        if cleaned.trim().is_empty() {
+            return Err(SympatchError::InvalidOperation {
+                message: "python body cannot be empty; use 'pass' if intentionally empty".into(),
+            });
+        }
+        let body_line_start = line_start_offset(source, body_span.start);
+        let multi_line_body = source[body_line_start..body_span.start]
+            .bytes()
+            .all(|b| b == b' ' || b == b'\t');
+
+        if multi_line_body {
+            let body_indent = &source[body_line_start..body_span.start];
+            let target_indent = if body_indent.is_empty() {
+                inner_indent.as_str()
+            } else {
+                body_indent
+            };
+            let reindented = reindent_block(cleaned, target_indent);
+            let normalized = normalize_eol(&reindented, eol);
+            let mut out = String::with_capacity(source.len() + normalized.len());
+            out.push_str(&source[..body_line_start]);
+            out.push_str(&normalized);
+            out.push_str(&source[body_span.end..]);
+            Ok(out)
+        } else {
+            // Single-line `def foo(): pass` -> expand to indented block
+            let reindented = reindent_block(cleaned, &inner_indent);
+            let normalized = normalize_eol(&format!("\n{reindented}"), eol);
+            // Strip any single space between `:` and `pass` so we don't leave trailing space.
+            let mut cut_start = body_span.start;
+            while cut_start > 0 && source.as_bytes()[cut_start - 1] == b' ' {
+                cut_start -= 1;
+            }
+            let mut out = String::with_capacity(source.len() + normalized.len());
+            out.push_str(&source[..cut_start]);
+            out.push_str(&normalized);
+            out.push_str(&source[body_span.end..]);
+            Ok(out)
+        }
+    }
+}
+
+fn do_insert_before(source: &str, sym: &Symbol, content: &str, eol: Eol) -> String {
+    let line_start = line_start_offset(source, sym.full_span.start);
+    let indent = line_indent_at(source, sym.full_span.start);
+    let cleaned = trim_outer_blank_lines(content);
+    let reindented = reindent_block(cleaned, indent);
+    let sep = if matches!(sym.kind, SymbolKind::Const | SymbolKind::Static | SymbolKind::Var) {
+        eol.as_str().to_string()
+    } else {
+        format!("{}{}", eol.as_str(), eol.as_str())
+    };
+    let normalized = normalize_eol(&reindented, eol);
+
+    let mut out = String::with_capacity(source.len() + normalized.len() + sep.len());
+    out.push_str(&source[..line_start]);
+    out.push_str(&normalized);
+    out.push_str(&sep);
+    out.push_str(&source[line_start..]);
+    out
+}
+
+fn do_insert_after(source: &str, sym: &Symbol, content: &str, eol: Eol) -> String {
+    let indent = line_indent_at(source, sym.full_span.start);
+    let cleaned = trim_outer_blank_lines(content);
+    let reindented = reindent_block(cleaned, indent);
+    let sep = if matches!(sym.kind, SymbolKind::Const | SymbolKind::Static | SymbolKind::Var) {
+        eol.as_str().to_string()
+    } else {
+        format!("{}{}", eol.as_str(), eol.as_str())
+    };
+    let normalized = normalize_eol(&reindented, eol);
+
+    let mut out = String::with_capacity(source.len() + normalized.len() + sep.len());
+    out.push_str(&source[..sym.full_span.end]);
+    out.push_str(&sep);
+    out.push_str(&normalized);
+    out.push_str(&source[sym.full_span.end..]);
+    out
+}
+
+fn do_insert_inside(
+    source: &str,
+    lang: Language,
+    sym: &Symbol,
+    content: &str,
+    position: InsertPosition,
+    eol: Eol,
+    indent_unit: &str,
+) -> Result<String> {
+    let body_span = sym.body_span.ok_or_else(|| SympatchError::InvalidOperation {
+        message: format!(
+            "symbol '{}' ({}) is not a container with an insertable body",
+            sym.qualified_name,
+            sym.kind.as_str()
+        ),
+    })?;
+
+    let owner_indent = line_indent_at(source, sym.span.start);
+    let child_indent = format!("{owner_indent}{indent_unit}");
+    let cleaned = trim_outer_blank_lines(content);
+    let e = eol.as_str();
+
+    if lang.uses_braces() {
+        let body_text = &source[body_span.start..body_span.end];
+        if !body_text.starts_with('{') || !body_text.ends_with('}') {
+            return Err(SympatchError::InvalidOperation {
+                message: format!(
+                    "symbol '{}' body is not brace-delimited",
+                    sym.qualified_name
+                ),
+            });
+        }
+        let inner = &body_text[1..body_text.len() - 1];
+        let reindented = normalize_eol(&reindent_block(cleaned, &child_indent), eol);
+
+        if inner.trim().is_empty() {
+            let replacement = format!("{{{e}{reindented}{e}{owner_indent}}}");
+            let mut out = String::with_capacity(source.len() + replacement.len());
+            out.push_str(&source[..body_span.start]);
+            out.push_str(&replacement);
+            out.push_str(&source[body_span.end..]);
+            return Ok(out);
+        }
+
+        let use_blank_line = matches!(
+            sym.kind,
+            SymbolKind::Impl | SymbolKind::Class | SymbolKind::Trait | SymbolKind::Module
+        );
+        let gap = if use_blank_line {
+            format!("{e}{e}")
+        } else {
+            e.to_string()
+        };
+
+        match position {
+            InsertPosition::Top => {
+                // Insert right after `{` and any immediate newline after `{`.
+                let mut insert_at = body_span.start + 1;
+                if source[insert_at..].starts_with("\r\n") {
+                    insert_at += 2;
+                } else if source[insert_at..].starts_with('\n') {
+                    insert_at += 1;
+                }
+                let mut out = String::with_capacity(source.len() + reindented.len() + 4);
+                out.push_str(&source[..insert_at]);
+                if insert_at == body_span.start + 1 {
+                    out.push_str(e);
+                }
+                out.push_str(&reindented);
+                out.push_str(&gap);
+                out.push_str(&source[insert_at..]);
+                Ok(out)
+            }
+            InsertPosition::Bottom => {
+                let close_brace = body_span.end - 1;
+                let close_line_start = line_start_offset(source, close_brace);
+                let close_on_own_line = source[close_line_start..close_brace]
+                    .bytes()
+                    .all(|b| b == b' ' || b == b'\t');
+
+                if close_on_own_line {
+                    let before = &source[..close_line_start];
+                    let before_trimmed = before.trim_end_matches(['\r', '\n']);
+                    let mut out = String::with_capacity(source.len() + reindented.len() + 8);
+                    out.push_str(before_trimmed);
+                    out.push_str(&gap);
+                    out.push_str(&reindented);
+                    out.push_str(e);
+                    out.push_str(&source[close_line_start..]);
+                    Ok(out)
+                } else {
+                    // Single-line container like `impl Foo { fn a() {} }`
+                    let before = source[..close_brace].trim_end();
+                    let mut out = String::with_capacity(source.len() + reindented.len() + 8);
+                    out.push_str(before);
+                    out.push_str(e);
+                    out.push_str(&reindented);
+                    out.push_str(e);
+                    out.push_str(owner_indent);
+                    out.push_str(&source[close_brace..]);
+                    Ok(out)
+                }
+            }
+        }
+    } else {
+        // Python class/function container
+        let body_line_start = line_start_offset(source, body_span.start);
+        let existing_child_indent = if source[body_line_start..body_span.start]
+            .bytes()
+            .all(|b| b == b' ' || b == b'\t')
+            && body_span.start > body_line_start
+        {
+            &source[body_line_start..body_span.start]
+        } else {
+            child_indent.as_str()
+        };
+        let reindented = normalize_eol(&reindent_block(cleaned, existing_child_indent), eol);
+
+        match position {
+            InsertPosition::Top => {
+                let mut out = String::with_capacity(source.len() + reindented.len() + 4);
+                out.push_str(&source[..body_line_start]);
+                out.push_str(&reindented);
+                out.push_str(e);
+                out.push_str(e);
+                out.push_str(&source[body_line_start..]);
+                Ok(out)
+            }
+            InsertPosition::Bottom => {
+                let mut out = String::with_capacity(source.len() + reindented.len() + 4);
+                out.push_str(&source[..body_span.end]);
+                out.push_str(e);
+                out.push_str(e);
+                out.push_str(&reindented);
+                out.push_str(&source[body_span.end..]);
+                Ok(out)
+            }
+        }
+    }
+}
+
+fn do_delete_symbol(source: &str, sym: &Symbol, eol: Eol) -> String {
+    let line_start = line_start_offset(source, sym.full_span.start);
+    let only_ws_before = source[line_start..sym.full_span.start]
+        .bytes()
+        .all(|b| b == b' ' || b == b'\t');
+    let del_start = if only_ws_before {
+        line_start
+    } else {
+        sym.full_span.start
+    };
+
+    // Consume trailing horizontal whitespace and up to one newline (plus one extra blank line
+    // if removing leaves double blank lines).
+    let mut del_end = sym.full_span.end;
+    let bytes = source.as_bytes();
+    while del_end < bytes.len() && (bytes[del_end] == b' ' || bytes[del_end] == b'\t') {
+        del_end += 1;
+    }
+    if source[del_end..].starts_with("\r\n") {
+        del_end += 2;
+    } else if source[del_end..].starts_with('\n') {
+        del_end += 1;
+    }
+
+    // Avoid leaving 3+ blank lines by eating one trailing blank line if preceded by a blank line
+    // or at the very start of the file.
+    let preceded_by_blank = del_start == 0
+        || source[..del_start].ends_with("\n\n")
+        || source[..del_start].ends_with("\r\n\r\n");
+    if preceded_by_blank {
+        if source[del_end..].starts_with("\r\n") {
+            del_end += 2;
+        } else if source[del_end..].starts_with('\n') {
+            del_end += 1;
+        }
+    }
+
+    let mut out = String::with_capacity(source.len());
+    out.push_str(&source[..del_start]);
+    out.push_str(&source[del_end..]);
+
+    // Collapse accidental triple newlines around the cut point while preserving file EOL.
+    let triple = format!("{}{}{}", eol.as_str(), eol.as_str(), eol.as_str());
+    let double = format!("{}{}", eol.as_str(), eol.as_str());
+    while out.contains(&triple) {
+        out = out.replace(&triple, &double);
+    }
+    out
+}
+
+#[allow(clippy::too_many_arguments)]
+fn do_rename_symbol(
+    source: &str,
+    lang: Language,
+    path_label: &str,
+    symbols: &[Symbol],
+    symbol_query: &str,
+    new_name: &str,
+    scope_query: Option<&str>,
+    expected_symbol_hash: Option<&str>,
+) -> Result<String> {
+    if !is_valid_identifier(new_name) {
+        return Err(SympatchError::InvalidOperation {
+            message: format!("invalid identifier for rename: '{new_name}'"),
+        });
+    }
+
+    let (old_ident, search_range) = if let Some(sq) = scope_query {
+        let scope_sym = resolve_symbol(symbols, sq)?;
+        verify_expected_hash(path_label, scope_sym, source, expected_symbol_hash)?;
+        let leaf = if symbol_query == scope_sym.qualified_name {
+            scope_sym.name.as_str()
+        } else {
+            symbol_query
+        };
+        (leaf.to_string(), scope_sym.span)
+    } else {
+        let sym = resolve_symbol(symbols, symbol_query)?;
+        verify_expected_hash(path_label, sym, source, expected_symbol_hash)?;
+        (
+            sym.name.clone(),
+            ByteSpan {
+                start: 0,
+                end: source.len(),
+            },
+        )
+    };
+
+    let tree = parse_source(source, lang, path_label)?;
+    let mut matches: Vec<ByteSpan> = Vec::new();
+    let mut cursor = tree.walk();
+    let mut visited_children = false;
+
+    loop {
+        let node = cursor.node();
+        if !visited_children {
+            let start = node.start_byte();
+            let end = node.end_byte();
+            if start >= search_range.start
+                && end <= search_range.end
+                && is_identifier_node_kind(node.kind())
+                && &source[start..end] == old_ident
+            {
+                matches.push(ByteSpan { start, end });
+            }
+        }
+
+        if !visited_children && cursor.goto_first_child() {
+            visited_children = false;
+            continue;
+        }
+        if cursor.goto_next_sibling() {
+            visited_children = false;
+            continue;
+        }
+        if !cursor.goto_parent() {
+            break;
+        }
+        visited_children = true;
+    }
+
+    if matches.is_empty() {
+        return Err(SympatchError::SymbolNotFound {
+            symbol: old_ident,
+            available: symbols.iter().map(|s| s.qualified_name.clone()).collect(),
+        });
+    }
+
+    // Apply in reverse byte order so offsets remain exact.
+    matches.sort_by_key(|s| std::cmp::Reverse(s.start));
+    let mut out = source.to_string();
+    for span in matches {
+        out.replace_range(span.start..span.end, new_name);
+    }
+    Ok(out)
+}
+
+fn is_valid_identifier(name: &str) -> bool {
+    let mut chars = name.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    (first.is_alphabetic() || first == '_' || first == '$')
+        && chars.all(|c| c.is_alphanumeric() || c == '_' || c == '$')
+}
+
+fn is_identifier_node_kind(kind: &str) -> bool {
+    matches!(
+        kind,
+        "identifier"
+            | "type_identifier"
+            | "field_identifier"
+            | "property_identifier"
+            | "shorthand_property_identifier"
+            | "shorthand_property_identifier_pattern"
+            | "shorthand_field_identifier"
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn replace_body_preserves_signature_docs_and_attributes() {
+        let src = r#"/// Adds two numbers.
+#[inline]
+pub fn add(a: i32, b: i32) -> i32 {
+    a + b
+}
+"#;
+        let out = apply_ops_in_memory(
+            src,
+            Language::Rust,
+            "math.rs",
+            &[PatchOp::ReplaceBody {
+                symbol: "add".into(),
+                content: "let sum = a.saturating_add(b);\nsum".into(),
+                expected_symbol_hash: None,
+            }],
+            &PatchOptions::default(),
+        )
+        .unwrap();
+
+        assert!(out.syntax_valid);
+        assert!(out.changed);
+        assert!(out.patched_source.contains("/// Adds two numbers."));
+        assert!(out.patched_source.contains("#[inline]"));
+        assert!(
+            out.patched_source
+                .contains("pub fn add(a: i32, b: i32) -> i32 {\n    let sum = a.saturating_add(b);\n    sum\n}")
+        );
+    }
+
+    #[test]
+    fn insert_inside_impl_and_class_auto_indents() {
+        let src = r#"pub struct Counter {
+    n: usize,
+}
+
+impl Counter {
+    pub fn get(&self) -> usize {
+        self.n
+    }
+}
+"#;
+        let out = apply_ops_in_memory(
+            src,
+            Language::Rust,
+            "counter.rs",
+            &[PatchOp::InsertInside {
+                symbol: "impl Counter".into(),
+                content: "pub fn reset(&mut self) {\n    self.n = 0;\n}".into(),
+                position: Some(InsertPosition::Bottom),
+                expected_symbol_hash: None,
+            }],
+            &PatchOptions::default(),
+        )
+        .unwrap();
+
+        assert!(out.syntax_valid);
+        assert!(
+            out.patched_source
+                .contains("    pub fn reset(&mut self) {\n        self.n = 0;\n    }\n}")
+        );
+    }
+
+    #[test]
+    fn rejects_syntax_error_before_write() {
+        let src = "pub fn ok() -> i32 {\n    1\n}\n";
+        let err = apply_ops_in_memory(
+            src,
+            Language::Rust,
+            "ok.rs",
+            &[PatchOp::ReplaceBody {
+                symbol: "ok".into(),
+                content: "let x = (1 + ;".into(),
+                expected_symbol_hash: None,
+            }],
+            &PatchOptions::default(),
+        )
+        .unwrap_err();
+
+        assert!(matches!(err, SympatchError::SyntaxErrorIntroduced { .. }));
+    }
+
+    #[test]
+    fn rename_symbol_skips_comments_and_strings() {
+        let src = r#"// compute_tax calculates tax.
+pub fn compute_tax(amount: f64) -> f64 {
+    let label = "compute_tax";
+    let _ = label;
+    amount * 0.1
+}
+
+pub fn total(amount: f64) -> f64 {
+    amount + compute_tax(amount)
+}
+"#;
+        let out = apply_ops_in_memory(
+            src,
+            Language::Rust,
+            "tax.rs",
+            &[PatchOp::RenameSymbol {
+                symbol: "compute_tax".into(),
+                new_name: "calc_vat".into(),
+                scope: None,
+                expected_symbol_hash: None,
+            }],
+            &PatchOptions::default(),
+        )
+        .unwrap();
+
+        assert!(out.syntax_valid);
+        assert!(out.patched_source.contains("// compute_tax calculates tax."));
+        assert!(out.patched_source.contains("let label = \"compute_tax\";"));
+        assert!(out.patched_source.contains("pub fn calc_vat(amount: f64)"));
+        assert!(out.patched_source.contains("amount + calc_vat(amount)"));
+    }
+
+    #[test]
+    fn python_replace_body_and_insert_inside() {
+        let src = r#"class Calc:
+    @staticmethod
+    def add(a: int, b: int) -> int:
+        return a + b
+"#;
+        let out = apply_ops_in_memory(
+            src,
+            Language::Python,
+            "calc.py",
+            &[
+                PatchOp::ReplaceBody {
+                    symbol: "Calc.add".into(),
+                    content: "total = a + b\nreturn total".into(),
+                    expected_symbol_hash: None,
+                },
+                PatchOp::InsertInside {
+                    symbol: "Calc".into(),
+                    content: "def sub(self, a: int, b: int) -> int:\n    return a - b".into(),
+                    position: Some(InsertPosition::Bottom),
+                    expected_symbol_hash: None,
+                },
+            ],
+            &PatchOptions::default(),
+        )
+        .unwrap();
+
+        assert!(out.syntax_valid);
+        assert!(out.patched_source.contains("@staticmethod"));
+        assert!(
+            out.patched_source
+                .contains("        total = a + b\n        return total")
+        );
+        assert!(
+            out.patched_source
+                .contains("    def sub(self, a: int, b: int) -> int:\n        return a - b")
+        );
+    }
+
+    #[test]
+    fn delete_symbol_removes_docs_and_attributes_cleanly() {
+        let src = r#"pub fn first() -> i32 {
+    1
+}
+
+/// Deprecated helper.
+#[allow(dead_code)]
+pub fn obsolete() -> i32 {
+    2
+}
+
+pub fn last() -> i32 {
+    3
+}
+"#;
+        let out = apply_ops_in_memory(
+            src,
+            Language::Rust,
+            "del.rs",
+            &[PatchOp::DeleteSymbol {
+                symbol: "obsolete".into(),
+                expected_symbol_hash: None,
+            }],
+            &PatchOptions::default(),
+        )
+        .unwrap();
+
+        assert!(out.syntax_valid);
+        assert!(!out.patched_source.contains("obsolete"));
+        assert!(!out.patched_source.contains("Deprecated helper"));
+        assert!(!out.patched_source.contains("#[allow(dead_code)]"));
+        assert!(!out.patched_source.contains("\n\n\n"));
+        assert!(out.patched_source.contains("pub fn first()"));
+        assert!(out.patched_source.contains("pub fn last()"));
+    }
+}
