@@ -1055,3 +1055,333 @@ fn token_stream_handles_python_triple_quoted_strings_and_wrapping() {
     assert!(out2.overwrite.is_none());
     assert_eq!(metrics2.healed_tokens, 0);
 }
+
+#[test]
+fn c_and_cpp_indexing_structural_patching_and_syntax_guard() {
+    // 1. C file: struct, enum, typedef, macro, pointer-returning function
+    let c_src = r#"#include <stddef.h>
+
+typedef unsigned int u32_t;
+
+#define CLAMP(x, lo, hi) ((x) < (lo) ? (lo) : ((x) > (hi) ? (hi) : (x)))
+
+struct Buffer {
+    size_t len;
+};
+
+enum Status {
+    STATUS_OK = 0,
+    STATUS_ERR = 1,
+};
+
+/* Allocates buffer pointer. */
+void *alloc_buf(size_t n) {
+    return (void *)n;
+}
+"#;
+    let c_outline = index_source(c_src, Language::C, "buf.c").unwrap();
+    assert!(c_outline.syntax_errors.is_empty());
+    let c_names: Vec<&str> = c_outline
+        .symbols
+        .iter()
+        .map(|s| s.qualified_name.as_str())
+        .collect();
+    assert_eq!(
+        c_names,
+        vec!["u32_t", "CLAMP", "Buffer", "Status", "alloc_buf"]
+    );
+
+    let c_patched = apply_ops_in_memory(
+        c_src,
+        Language::C,
+        "buf.c",
+        &[
+            PatchOp::ReplaceBody {
+                symbol: "alloc_buf".into(),
+                content: "if (n == 0) return NULL;\nreturn (void *)n;".into(),
+                expected_symbol_hash: None,
+            },
+            PatchOp::RenameSymbol {
+                symbol: "alloc_buf".into(),
+                new_name: "create_buf".into(),
+                scope: None,
+                expected_symbol_hash: None,
+            },
+        ],
+        &PatchOptions::default(),
+    )
+    .unwrap();
+    assert!(c_patched.syntax_valid);
+    assert!(
+        c_patched
+            .patched_source
+            .contains("void *create_buf(size_t n)")
+    );
+    assert!(
+        c_patched
+            .patched_source
+            .contains("/* Allocates buffer pointer. */")
+    );
+
+    // 2. C++ file: namespace, template, class + inline method, out-of-line qualified method
+    let cpp_src = r#"namespace win {
+
+template <typename T>
+T max_val(T a, T b) {
+    return a > b ? a : b;
+}
+
+class WindowHook {
+public:
+    int radius() const {
+        return 20;
+    }
+};
+
+void WindowHook::apply() {
+    int r = radius();
+    (void)r;
+}
+
+}
+"#;
+    let cpp_outline = index_source(cpp_src, Language::Cpp, "hook.cpp").unwrap();
+    assert!(cpp_outline.syntax_errors.is_empty());
+    let cpp_names: Vec<&str> = cpp_outline
+        .symbols
+        .iter()
+        .map(|s| s.qualified_name.as_str())
+        .collect();
+    assert!(cpp_names.contains(&"win"));
+    assert!(cpp_names.contains(&"win::max_val"));
+    assert!(cpp_names.contains(&"win::WindowHook"));
+    assert!(cpp_names.contains(&"win::WindowHook::radius"));
+    assert!(cpp_names.contains(&"win::WindowHook::apply"));
+
+    let cpp_patched = apply_ops_in_memory(
+        cpp_src,
+        Language::Cpp,
+        "hook.cpp",
+        &[PatchOp::ReplaceBody {
+            symbol: "win::WindowHook::radius".into(),
+            content: "return 26;".into(),
+            expected_symbol_hash: None,
+        }],
+        &PatchOptions::default(),
+    )
+    .unwrap();
+    assert!(cpp_patched.syntax_valid);
+    assert!(cpp_patched.patched_source.contains("return 26;"));
+
+    // Syntax error in C++ rejected before disk write
+    let cpp_err = apply_ops_in_memory(
+        cpp_src,
+        Language::Cpp,
+        "hook.cpp",
+        &[PatchOp::ReplaceBody {
+            symbol: "win::WindowHook::radius".into(),
+            content: "return (26 + ;".into(),
+            expected_symbol_hash: None,
+        }],
+        &PatchOptions::default(),
+    )
+    .unwrap_err();
+    assert!(matches!(
+        cpp_err,
+        SympatchError::SyntaxErrorIntroduced { .. }
+    ));
+}
+
+#[test]
+fn json_and_jsonc_indexing_syntax_guard_and_hook_safety() {
+    let dir = TempDir::new().unwrap();
+    let pkg = dir.path().join("package.json");
+    fs::write(
+        &pkg,
+        "{\n  \"name\": \"demo\",\n  \"dependencies\": {\n    \"zod\": \"^3.23.0\"\n  }\n}\n",
+    )
+    .unwrap();
+
+    let outline = outline_file(&pkg).unwrap();
+    assert!(outline.syntax_errors.is_empty());
+    let names: Vec<&str> = outline
+        .symbols
+        .iter()
+        .map(|s| s.qualified_name.as_str())
+        .collect();
+    assert_eq!(names, vec!["name", "dependencies"]);
+
+    // Trailing comma / missing comma in package.json MUST be denied by PreToolUse syntax guard!
+    let bad_edit = serde_json::json!({
+        "toolCall": {
+            "name": "edit_file",
+            "args": {
+                "Path": pkg.to_str().unwrap(),
+                "Target": "    \"zod\": \"^3.23.0\"",
+                "Replacement": "    \"zod\": \"^3.23.0\","
+            }
+        }
+    });
+    let (out, metrics) =
+        sympatch::hook::evaluate_pre_tool_use_json_with_metrics(&bad_edit.to_string());
+    assert_eq!(out.decision, "deny");
+    assert!(metrics.syntax_blocked);
+
+    // JSONC file (`tsconfig.json` / `plugin.json`) with comments MUST NOT be falsely denied on write_file!
+    let tsconfig = dir.path().join("tsconfig.json");
+    let jsonc_write = serde_json::json!({
+        "toolCall": {
+            "name": "write_file",
+            "args": {
+                "Path": tsconfig.to_str().unwrap(),
+                "Content": "{\n  // Strict mode enabled\n  \"compilerOptions\": {\n    \"strict\": true,\n  }\n}\n",
+                "Overwrite": true
+            }
+        }
+    });
+    let (out_jsonc, metrics_jsonc) =
+        sympatch::hook::evaluate_pre_tool_use_json_with_metrics(&jsonc_write.to_string());
+    assert_eq!(out_jsonc.decision, "allow");
+    assert!(!metrics_jsonc.syntax_blocked);
+}
+
+#[test]
+fn toml_sections_concurrent_auto_merge_and_syntax_guard() {
+    let dir = TempDir::new().unwrap();
+    let cargo_toml = dir.path().join("Cargo.toml");
+    fs::write(
+        &cargo_toml,
+        r#"[package]
+name = "demo"
+version = "0.1.0"
+description = """
+[not.a.section]
+still a string
+"""
+
+[dependencies]
+serde = "1.0"
+
+[profile.release]
+opt-level = 3
+"#,
+    )
+    .unwrap();
+
+    let outline = outline_file(&cargo_toml).unwrap();
+    assert!(outline.syntax_errors.is_empty());
+    let names: Vec<&str> = outline
+        .symbols
+        .iter()
+        .map(|s| s.qualified_name.as_str())
+        .collect();
+    // Must ignore `[not.a.section]` inside multiline string!
+    assert_eq!(names, vec!["package", "dependencies", "profile.release"]);
+
+    let base_fh = outline.file_hash.clone();
+    let deps_hash = outline.symbols[1].symbol_hash.clone();
+    let prof_hash = outline.symbols[2].symbol_hash.clone();
+
+    // Agent A updates [dependencies]
+    patch_file(&FilePatchRequest {
+        path: cargo_toml.clone(),
+        ops: vec![PatchOp::ReplaceSymbol {
+            symbol: "dependencies".into(),
+            content: "[dependencies]\nserde = \"1.0\"\ntoml = \"0.8\"".into(),
+            preserve_leading: None,
+            expected_symbol_hash: Some(deps_hash),
+        }],
+        base_file_hash: Some(base_fh.clone()),
+        base_symbol_hashes: BTreeMap::new(),
+        dry_run: false,
+        allow_syntax_errors: false,
+    })
+    .unwrap();
+
+    // Agent B concurrently updates [profile.release] using stale base_fh -> auto-merges cleanly!
+    let res_b = patch_file(&FilePatchRequest {
+        path: cargo_toml.clone(),
+        ops: vec![PatchOp::ReplaceSymbol {
+            symbol: "profile.release".into(),
+            content: "[profile.release]\nopt-level = 3\nlto = \"thin\"".into(),
+            preserve_leading: None,
+            expected_symbol_hash: Some(prof_hash),
+        }],
+        base_file_hash: Some(base_fh),
+        base_symbol_hashes: BTreeMap::new(),
+        dry_run: false,
+        allow_syntax_errors: false,
+    })
+    .unwrap();
+    assert!(res_b.merged_concurrently);
+    assert!(res_b.syntax_valid);
+
+    let after = fs::read_to_string(&cargo_toml).unwrap();
+    assert!(after.contains("toml = \"0.8\""));
+    assert!(after.contains("lto = \"thin\""));
+
+    // Invalid TOML via PreToolUse edit_file MUST be denied before touching disk!
+    let bad_toml = serde_json::json!({
+        "toolCall": {
+            "name": "edit_file",
+            "args": {
+                "Path": cargo_toml.to_str().unwrap(),
+                "Target": "opt-level = 3",
+                "Replacement": "opt-level = [3, "
+            }
+        }
+    });
+    let (out, metrics) =
+        sympatch::hook::evaluate_pre_tool_use_json_with_metrics(&bad_toml.to_string());
+    assert_eq!(out.decision, "deny");
+    assert!(metrics.syntax_blocked);
+    assert!(out.reason.unwrap().contains("TOML_ERROR"));
+}
+
+#[test]
+fn hook_skips_oversized_and_minified_files_fast() {
+    let dir = TempDir::new().unwrap();
+
+    // 1. Minified single-line JS bundle (> 8 KiB on one line)
+    let min_js = dir.path().join("bundle.min.js");
+    let long_line = format!("var a = \"{}\";\n", "x".repeat(10_000));
+    fs::write(&min_js, &long_line).unwrap();
+    let payload_min = serde_json::json!({
+        "toolCall": {
+            "name": "edit_file",
+            "args": {
+                "Path": min_js.to_str().unwrap(),
+                "Target": "var a =",
+                "Replacement": "var a = ("
+            }
+        }
+    });
+    let (out_min, m_min) =
+        sympatch::hook::evaluate_pre_tool_use_json_with_metrics(&payload_min.to_string());
+    assert_eq!(out_min.decision, "allow");
+    assert!(m_min.skipped_large);
+
+    // 2. Oversized Rust file (> 512 KiB)
+    let huge_rs = dir.path().join("generated.rs");
+    let mut huge = String::with_capacity(600_000);
+    for i in 0..15_000 {
+        huge.push_str(&format!("pub const ITEM_{i}: usize = {i};\n"));
+    }
+    assert!(huge.len() as u64 > sympatch::hook::MAX_HOOK_FILE_BYTES);
+    fs::write(&huge_rs, &huge).unwrap();
+
+    let payload_huge = serde_json::json!({
+        "toolCall": {
+            "name": "edit_file",
+            "args": {
+                "Path": huge_rs.to_str().unwrap(),
+                "Target": "pub const ITEM_0: usize = 0;",
+                "Replacement": "pub const ITEM_0: usize = 1;"
+            }
+        }
+    });
+    let (out_huge, m_huge) =
+        sympatch::hook::evaluate_pre_tool_use_json_with_metrics(&payload_huge.to_string());
+    assert_eq!(out_huge.decision, "allow");
+    assert!(m_huge.skipped_large);
+}
