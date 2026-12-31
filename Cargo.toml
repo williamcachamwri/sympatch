@@ -1,0 +1,32 @@
+[package]
+name = "sympatch"
+version = "0.1.0"
+edition = "2024"
+description = "AST-symbol patch engine and conflict-free concurrent editor for coding agents (CLI + MCP)"
+license = "MIT"
+readme = "README.md"
+keywords = ["ast", "tree-sitter", "mcp", "patch", "agent"]
+categories = ["command-line-utilities", "development-tools"]
+
+[dependencies]
+blake3 = "1.8"
+clap = { version = "4.5", features = ["derive"] }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+similar = "2.7"
+thiserror = "2.0"
+tree-sitter = "0.24"
+tree-sitter-go = "0.23"
+tree-sitter-javascript = "0.23"
+tree-sitter-python = "0.23"
+tree-sitter-rust = "0.23"
+tree-sitter-typescript = "0.23"
+
+[dev-dependencies]
+tempfile = "3.19"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = "symbols"
