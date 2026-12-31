@@ -4,6 +4,21 @@ AST-aware file editor for coding agents. It ships as a single Rust binary that r
 
 Instead of reading whole files and patching by brittle substring matching, `sympatch` addresses symbols by Tree-sitter AST spans, checks syntax before touching disk, and auto-merges concurrent edits to disjoint symbols under advisory file locks.
 
+## Why pair it with built-in agent tools
+
+Default coding-agent tools (such as Antigravity's built-in `read_file`, `edit_file`, and `write_file`) work on raw text. `sympatch` fixes the failure modes that show up in real repositories without giving up native IDE diff summaries (`Edited file +x -y`):
+
+| Area | Built-in `read_file` / `edit_file` | With `sympatch` (hook + MCP) |
+| --- | --- | --- |
+| Context cost on large files | Reads whole files or guesses line ranges | `outline` + scoped `read` cuts payload size by `69%–84%` on `700–1,600`-line files |
+| Broken syntax | Writes invalid syntax to disk; caught only after a build/lint cycle | Re-parses in memory before disk writes and blocks new syntax errors |
+| Whitespace, CRLF, BOM drift | Exact-substring match fails on 1-space indent, EOL, or line-wrap drift | Auto-heals EOL, indentation, and unambiguous token-stream wrapping; keeps UTF-8 BOM |
+| Parallel agents on one file | Stale-text failures or silent last-writer-wins overwrites | BLAKE3 per-symbol CAS + file locks auto-merge disjoint edits and `ensure_import`; rejects true collisions (`SYMBOL_CONFLICT`) |
+| Renames and references | Text search/replace matches comments, strings, and substrings | AST-only `rename_symbol` and `refs` skip comments/strings and return enclosing symbol hashes |
+| Multi-file safety and undo | Sequential writes with no rollback boundary | All-or-nothing multi-file batches plus a 20-entry CAS-checked undo journal (`sympatch undo`) |
+
+Normal single-agent edits keep using native `edit_file` / `write_file` guarded by `PreToolUse`, so Antigravity keeps showing native `+x -y` diffs while gaining syntax checks and drift healing automatically.
+
 ## What it does
 
 - **20 languages and formats**: Rust, TypeScript/TSX, JavaScript/JSX, Python, Go, C, C++, Java, C#, Bash, Ruby, PHP, HTML, CSS, JSON/JSONC, TOML, YAML, and Markdown.
