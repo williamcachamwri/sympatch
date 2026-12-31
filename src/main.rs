@@ -1,3 +1,435 @@
-fn main() {
-    println!("sympatch");
+use std::collections::BTreeMap;
+use std::fs;
+use std::io::{self, Read};
+use std::path::PathBuf;
+use std::process::ExitCode;
+
+use clap::{Parser, Subcommand, ValueEnum};
+use serde_json::json;
+
+use sympatch::error::{Result, SympatchError};
+use sympatch::mcp;
+use sympatch::merge::{
+    BatchPatchRequest, FilePatchRequest, outline_file, patch_batch, patch_file,
+    read_symbol_from_file,
+};
+use sympatch::patch::{InsertPosition, PatchOp};
+
+#[derive(Debug, Parser)]
+#[command(
+    name = "sympatch",
+    version,
+    about = "AST-symbol patch engine and conflict-free concurrent editor for coding agents (CLI + MCP)"
+)]
+struct Cli {
+    #[command(subcommand)]
+    command: Command,
+}
+
+#[derive(Debug, Subcommand)]
+enum Command {
+    /// Print compact AST symbol outline with line ranges, signatures, and per-symbol hashes.
+    Outline {
+        path: PathBuf,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Read one or more symbols with exact source, line range, file_hash, and symbol_hash.
+    Read {
+        path: PathBuf,
+        #[arg(required = true)]
+        symbols: Vec<String>,
+        /// Exclude leading doc comments, attributes, and decorators.
+        #[arg(long)]
+        no_leading: bool,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Apply a single structural AST patch operation to a file.
+    Patch {
+        path: PathBuf,
+        #[arg(long, value_enum)]
+        op: OpKind,
+        #[arg(long)]
+        symbol: String,
+        #[arg(long, conflicts_with = "content_file")]
+        content: Option<String>,
+        #[arg(long, conflicts_with = "content")]
+        content_file: Option<PathBuf>,
+        #[arg(long)]
+        new_name: Option<String>,
+        #[arg(long)]
+        scope: Option<String>,
+        #[arg(long, value_enum)]
+        position: Option<PosArg>,
+        #[arg(long)]
+        preserve_leading: Option<bool>,
+        #[arg(long)]
+        base_file_hash: Option<String>,
+        #[arg(long)]
+        expected_symbol_hash: Option<String>,
+        #[arg(long)]
+        dry_run: bool,
+        #[arg(long)]
+        allow_syntax_errors: bool,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Apply a JSON patch spec (single file or multi-file batch) from a file path or '-' for stdin.
+    Apply {
+        spec: String,
+        #[arg(long)]
+        dry_run: bool,
+        #[arg(long)]
+        allow_syntax_errors: bool,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Start the native MCP JSON-RPC 2.0 server over stdio.
+    Mcp,
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+enum OpKind {
+    ReplaceSymbol,
+    ReplaceBody,
+    InsertBefore,
+    InsertAfter,
+    InsertInside,
+    DeleteSymbol,
+    RenameSymbol,
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+enum PosArg {
+    Top,
+    Bottom,
+}
+
+fn main() -> ExitCode {
+    let cli = Cli::parse();
+    let json_errors = matches!(
+        &cli.command,
+        Command::Outline { json: true, .. }
+            | Command::Read { json: true, .. }
+            | Command::Patch { json: true, .. }
+            | Command::Apply { json: true, .. }
+    );
+
+    match run(cli) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(err) => {
+            if json_errors {
+                eprintln!(
+                    "{}",
+                    serde_json::to_string_pretty(&err.to_payload()).unwrap()
+                );
+            } else {
+                eprintln!("error: {err}");
+            }
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn run(cli: Cli) -> Result<()> {
+    match cli.command {
+        Command::Outline { path, json: as_json } => {
+            let outline = outline_file(&path)?;
+            if as_json {
+                let compact_symbols: Vec<_> = outline
+                    .symbols
+                    .iter()
+                    .map(|s| {
+                        json!({
+                            "qualified_name": s.qualified_name,
+                            "kind": s.kind,
+                            "start_line": s.start_line,
+                            "end_line": s.end_line,
+                            "signature": s.signature,
+                            "symbol_hash": s.symbol_hash,
+                            "occurrence": s.occurrence,
+                        })
+                    })
+                    .collect();
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&json!({
+                        "path": outline.path,
+                        "language": outline.language,
+                        "file_hash": outline.file_hash,
+                        "total_lines": outline.total_lines,
+                        "total_bytes": outline.total_bytes,
+                        "syntax_errors": outline.syntax_errors,
+                        "symbols": compact_symbols,
+                    }))
+                    .unwrap()
+                );
+            } else {
+                println!(
+                    "{} ({}, {} lines, file_hash={})",
+                    outline.path,
+                    outline.language.as_str(),
+                    outline.total_lines,
+                    outline.file_hash
+                );
+                for s in &outline.symbols {
+                    println!(
+                        "  {:10} {:36} L{}-L{}  [{}]  {}",
+                        s.kind.as_str(),
+                        s.qualified_name,
+                        s.start_line,
+                        s.end_line,
+                        s.symbol_hash,
+                        s.signature
+                    );
+                }
+            }
+            Ok(())
+        }
+        Command::Read {
+            path,
+            symbols,
+            no_leading,
+            json: as_json,
+        } => {
+            let include_leading = !no_leading;
+            let mut results = Vec::with_capacity(symbols.len());
+            for sym in &symbols {
+                results.push(read_symbol_from_file(&path, sym, include_leading)?);
+            }
+            if as_json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&json!({
+                        "path": results[0].path,
+                        "language": results[0].language,
+                        "file_hash": results[0].file_hash,
+                        "symbols": results,
+                    }))
+                    .unwrap()
+                );
+            } else {
+                for r in &results {
+                    println!(
+                        "// {} ({}) L{}-L{} file_hash={} symbol_hash={}",
+                        r.qualified_name,
+                        r.kind.as_str(),
+                        r.start_line,
+                        r.end_line,
+                        r.file_hash,
+                        r.symbol_hash
+                    );
+                    println!("{}", r.source);
+                }
+            }
+            Ok(())
+        }
+        Command::Patch {
+            path,
+            op,
+            symbol,
+            content,
+            content_file,
+            new_name,
+            scope,
+            position,
+            preserve_leading,
+            base_file_hash,
+            expected_symbol_hash,
+            dry_run,
+            allow_syntax_errors,
+            json: as_json,
+        } => {
+            let resolved_content = match (content, content_file) {
+                (Some(c), None) => Some(c),
+                (None, Some(cf)) => {
+                    let s = fs::read_to_string(&cf).map_err(|source| SympatchError::Io {
+                        path: cf.display().to_string(),
+                        source,
+                    })?;
+                    Some(s)
+                }
+                _ => None,
+            };
+
+            let patch_op = build_cli_op(
+                op,
+                symbol,
+                resolved_content,
+                new_name,
+                scope,
+                position,
+                preserve_leading,
+                expected_symbol_hash,
+            )?;
+
+            let result = patch_file(&FilePatchRequest {
+                path,
+                ops: vec![patch_op],
+                base_file_hash,
+                base_symbol_hashes: BTreeMap::new(),
+                dry_run,
+                allow_syntax_errors,
+            })?;
+
+            if as_json {
+                println!("{}", serde_json::to_string_pretty(&result).unwrap());
+            } else {
+                if !result.diff.is_empty() {
+                    print!("{}", result.diff);
+                }
+                eprintln!(
+                    "sympatch: {} (changed={}, dry_run={}, merged_concurrently={}, after_file_hash={})",
+                    result.path,
+                    result.changed,
+                    result.dry_run,
+                    result.merged_concurrently,
+                    result.after_file_hash
+                );
+            }
+            Ok(())
+        }
+        Command::Apply {
+            spec,
+            dry_run,
+            allow_syntax_errors,
+            json: as_json,
+        } => {
+            let raw = if spec == "-" {
+                let mut buf = String::new();
+                io::stdin()
+                    .read_to_string(&mut buf)
+                    .map_err(|source| SympatchError::Io {
+                        path: "<stdin>".into(),
+                        source,
+                    })?;
+                buf
+            } else {
+                fs::read_to_string(&spec).map_err(|source| SympatchError::Io {
+                    path: spec.clone(),
+                    source,
+                })?
+            };
+
+            let value: serde_json::Value =
+                serde_json::from_str(&raw).map_err(|e| SympatchError::InvalidOperation {
+                    message: format!("invalid JSON patch spec: {e}"),
+                })?;
+
+            if value.get("files").is_some() {
+                let mut batch: BatchPatchRequest =
+                    serde_json::from_value(value).map_err(|e| SympatchError::InvalidOperation {
+                        message: format!("invalid batch patch spec: {e}"),
+                    })?;
+                batch.dry_run |= dry_run;
+                batch.allow_syntax_errors |= allow_syntax_errors;
+                let res = patch_batch(&batch)?;
+                if as_json {
+                    println!("{}", serde_json::to_string_pretty(&res).unwrap());
+                } else {
+                    for f in &res.results {
+                        if !f.diff.is_empty() {
+                            print!("{}", f.diff);
+                        }
+                    }
+                    eprintln!(
+                        "sympatch batch: modified={}, merged_concurrently={}, dry_run={}",
+                        res.files_modified, res.files_merged_concurrently, res.dry_run
+                    );
+                }
+            } else {
+                let mut req: FilePatchRequest =
+                    serde_json::from_value(value).map_err(|e| SympatchError::InvalidOperation {
+                        message: format!("invalid file patch spec: {e}"),
+                    })?;
+                req.dry_run |= dry_run;
+                req.allow_syntax_errors |= allow_syntax_errors;
+                let res = patch_file(&req)?;
+                if as_json {
+                    println!("{}", serde_json::to_string_pretty(&res).unwrap());
+                } else {
+                    if !res.diff.is_empty() {
+                        print!("{}", res.diff);
+                    }
+                    eprintln!(
+                        "sympatch: {} (changed={}, dry_run={}, merged_concurrently={}, after_file_hash={})",
+                        res.path,
+                        res.changed,
+                        res.dry_run,
+                        res.merged_concurrently,
+                        res.after_file_hash
+                    );
+                }
+            }
+            Ok(())
+        }
+        Command::Mcp => mcp::run_stdio().map_err(|source| SympatchError::Io {
+            path: "<stdio>".into(),
+            source,
+        }),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_cli_op(
+    op: OpKind,
+    symbol: String,
+    content: Option<String>,
+    new_name: Option<String>,
+    scope: Option<String>,
+    position: Option<PosArg>,
+    preserve_leading: Option<bool>,
+    expected_symbol_hash: Option<String>,
+) -> Result<PatchOp> {
+    let need_content = || {
+        content.ok_or_else(|| SympatchError::InvalidOperation {
+            message: "--content or --content-file is required for this operation".into(),
+        })
+    };
+
+    Ok(match op {
+        OpKind::ReplaceSymbol => PatchOp::ReplaceSymbol {
+            symbol,
+            content: need_content()?,
+            preserve_leading,
+            expected_symbol_hash,
+        },
+        OpKind::ReplaceBody => PatchOp::ReplaceBody {
+            symbol,
+            content: need_content()?,
+            expected_symbol_hash,
+        },
+        OpKind::InsertBefore => PatchOp::InsertBefore {
+            symbol,
+            content: need_content()?,
+            expected_symbol_hash,
+        },
+        OpKind::InsertAfter => PatchOp::InsertAfter {
+            symbol,
+            content: need_content()?,
+            expected_symbol_hash,
+        },
+        OpKind::InsertInside => PatchOp::InsertInside {
+            symbol,
+            content: need_content()?,
+            position: position.map(|p| match p {
+                PosArg::Top => InsertPosition::Top,
+                PosArg::Bottom => InsertPosition::Bottom,
+            }),
+            expected_symbol_hash,
+        },
+        OpKind::DeleteSymbol => PatchOp::DeleteSymbol {
+            symbol,
+            expected_symbol_hash,
+        },
+        OpKind::RenameSymbol => PatchOp::RenameSymbol {
+            symbol,
+            new_name: new_name.ok_or_else(|| SympatchError::InvalidOperation {
+                message: "--new-name is required for rename-symbol".into(),
+            })?,
+            scope,
+            expected_symbol_hash,
+        },
+    })
 }
