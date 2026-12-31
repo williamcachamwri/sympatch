@@ -8,8 +8,8 @@ use crate::indent::{
     reindent_block,
 };
 use crate::lang::{
-    ByteSpan, Language, Symbol, SymbolKind, check_syntax_errors, index_source, parse_source,
-    resolve_symbol,
+    BodyStyle, ByteSpan, Language, Symbol, SymbolKind, check_syntax_errors, index_source,
+    parse_source, resolve_symbol,
 };
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -387,7 +387,10 @@ fn starts_with_leading_metadata(content: &str) -> bool {
     let trimmed = content.trim_start();
     trimmed.starts_with("///")
         || trimmed.starts_with("/**")
+        || trimmed.starts_with("/*")
+        || trimmed.starts_with("<!--")
         || trimmed.starts_with("#[")
+        || trimmed.starts_with("# ")
         || trimmed.starts_with('@')
         || trimmed.starts_with("//")
 }
@@ -474,76 +477,118 @@ fn do_replace_body(
 
     let owner_indent = line_indent_at(source, sym.span.start);
     let inner_indent = format!("{owner_indent}{indent_unit}");
+    let e = eol.as_str();
 
-    if lang.uses_braces() {
-        let trimmed = content.trim();
-        let replacement = if trimmed.starts_with('{') && trimmed.ends_with('}') {
-            let inner = &trimmed[1..trimmed.len() - 1];
-            if inner.trim().is_empty() {
+    match lang.body_style() {
+        BodyStyle::Braced => {
+            let trimmed = content.trim();
+            let replacement = if trimmed.starts_with('{') && trimmed.ends_with('}') {
+                let inner = &trimmed[1..trimmed.len() - 1];
+                if inner.trim().is_empty() {
+                    "{}".to_string()
+                } else if !trimmed.contains('\n') && !trimmed.contains('\r') {
+                    trimmed.to_string()
+                } else {
+                    let inner_clean = trim_outer_blank_lines(inner);
+                    let reindented = reindent_block(inner_clean, &inner_indent);
+                    format!("{{\n{reindented}\n{owner_indent}}}")
+                }
+            } else if trimmed.is_empty() {
                 "{}".to_string()
-            } else if !trimmed.contains('\n') && !trimmed.contains('\r') {
-                trimmed.to_string()
             } else {
-                let inner_clean = trim_outer_blank_lines(inner);
+                let inner_clean = trim_outer_blank_lines(content);
                 let reindented = reindent_block(inner_clean, &inner_indent);
                 format!("{{\n{reindented}\n{owner_indent}}}")
-            }
-        } else if trimmed.is_empty() {
-            "{}".to_string()
-        } else {
-            let inner_clean = trim_outer_blank_lines(content);
-            let reindented = reindent_block(inner_clean, &inner_indent);
-            format!("{{\n{reindented}\n{owner_indent}}}")
-        };
-
-        let normalized = normalize_eol(&replacement, eol);
-        let mut out = String::with_capacity(source.len() + normalized.len());
-        out.push_str(&source[..body_span.start]);
-        out.push_str(&normalized);
-        out.push_str(&source[body_span.end..]);
-        Ok(out)
-    } else {
-        // Python indented block
-        let cleaned = trim_outer_blank_lines(content);
-        if cleaned.trim().is_empty() {
-            return Err(SympatchError::InvalidOperation {
-                message: "python body cannot be empty; use 'pass' if intentionally empty".into(),
-            });
-        }
-        let body_line_start = line_start_offset(source, body_span.start);
-        let multi_line_body = source[body_line_start..body_span.start]
-            .bytes()
-            .all(|b| b == b' ' || b == b'\t');
-
-        if multi_line_body {
-            let body_indent = &source[body_line_start..body_span.start];
-            let target_indent = if body_indent.is_empty() {
-                inner_indent.as_str()
-            } else {
-                body_indent
             };
-            let reindented = reindent_block(cleaned, target_indent);
-            let normalized = normalize_eol(&reindented, eol);
+
+            let normalized = normalize_eol(&replacement, eol);
             let mut out = String::with_capacity(source.len() + normalized.len());
-            out.push_str(&source[..body_line_start]);
-            out.push_str(&normalized);
-            out.push_str(&source[body_span.end..]);
-            Ok(out)
-        } else {
-            // Single-line `def foo(): pass` -> expand to indented block
-            let reindented = reindent_block(cleaned, &inner_indent);
-            let normalized = normalize_eol(&format!("\n{reindented}"), eol);
-            // Strip any single space between `:` and `pass` so we don't leave trailing space.
-            let mut cut_start = body_span.start;
-            while cut_start > 0 && source.as_bytes()[cut_start - 1] == b' ' {
-                cut_start -= 1;
-            }
-            let mut out = String::with_capacity(source.len() + normalized.len());
-            out.push_str(&source[..cut_start]);
+            out.push_str(&source[..body_span.start]);
             out.push_str(&normalized);
             out.push_str(&source[body_span.end..]);
             Ok(out)
         }
+        BodyStyle::PythonIndent => {
+            let cleaned = trim_outer_blank_lines(content);
+            if cleaned.trim().is_empty() {
+                return Err(SympatchError::InvalidOperation {
+                    message: "python body cannot be empty; use 'pass' if intentionally empty"
+                        .into(),
+                });
+            }
+            let body_line_start = line_start_offset(source, body_span.start);
+            let multi_line_body = source[body_line_start..body_span.start]
+                .bytes()
+                .all(|b| b == b' ' || b == b'\t');
+
+            if multi_line_body {
+                let body_indent = &source[body_line_start..body_span.start];
+                let target_indent = if body_indent.is_empty() {
+                    inner_indent.as_str()
+                } else {
+                    body_indent
+                };
+                let reindented = reindent_block(cleaned, target_indent);
+                let normalized = normalize_eol(&reindented, eol);
+                let mut out = String::with_capacity(source.len() + normalized.len());
+                out.push_str(&source[..body_line_start]);
+                out.push_str(&normalized);
+                out.push_str(&source[body_span.end..]);
+                Ok(out)
+            } else {
+                let reindented = reindent_block(cleaned, &inner_indent);
+                let normalized = normalize_eol(&format!("\n{reindented}"), eol);
+                let mut cut_start = body_span.start;
+                while cut_start > 0 && source.as_bytes()[cut_start - 1] == b' ' {
+                    cut_start -= 1;
+                }
+                let mut out = String::with_capacity(source.len() + normalized.len());
+                out.push_str(&source[..cut_start]);
+                out.push_str(&normalized);
+                out.push_str(&source[body_span.end..]);
+                Ok(out)
+            }
+        }
+        BodyStyle::RubyEnd => {
+            let cleaned = trim_outer_blank_lines(content);
+            let replacement = if cleaned.trim().is_empty() {
+                String::new()
+            } else {
+                let reindented = reindent_block(cleaned, &inner_indent);
+                format!("{}{e}", normalize_eol(&reindented, eol))
+            };
+            let mut out = String::with_capacity(source.len() + replacement.len());
+            out.push_str(&source[..body_span.start]);
+            out.push_str(&replacement);
+            out.push_str(&source[body_span.end..]);
+            Ok(out)
+        }
+        BodyStyle::HtmlElement => {
+            let cleaned = trim_outer_blank_lines(content);
+            let existing_inner = &source[body_span.start..body_span.end];
+            let replacement = if cleaned.trim().is_empty() {
+                String::new()
+            } else if !cleaned.contains('\n')
+                && !cleaned.contains('\r')
+                && !existing_inner.contains('\n')
+            {
+                cleaned.trim().to_string()
+            } else {
+                let reindented = reindent_block(cleaned, &inner_indent);
+                format!("{e}{}{e}{owner_indent}", normalize_eol(&reindented, eol))
+            };
+            let mut out = String::with_capacity(source.len() + replacement.len());
+            out.push_str(&source[..body_span.start]);
+            out.push_str(&replacement);
+            out.push_str(&source[body_span.end..]);
+            Ok(out)
+        }
+        BodyStyle::Section => Err(SympatchError::InvalidOperation {
+            message: format!(
+                "replace_body is not supported for {} sections; use replace_symbol instead",
+                lang.as_str()
+            ),
+        }),
     }
 }
 
@@ -616,122 +661,222 @@ fn do_insert_inside(
     let cleaned = trim_outer_blank_lines(content);
     let e = eol.as_str();
 
-    if lang.uses_braces() {
-        let body_text = &source[body_span.start..body_span.end];
-        if !body_text.starts_with('{') || !body_text.ends_with('}') {
-            return Err(SympatchError::InvalidOperation {
-                message: format!(
-                    "symbol '{}' body is not brace-delimited",
-                    sym.qualified_name
-                ),
-            });
-        }
-        let inner = &body_text[1..body_text.len() - 1];
-        let reindented = normalize_eol(&reindent_block(cleaned, &child_indent), eol);
-
-        if inner.trim().is_empty() {
-            let replacement = format!("{{{e}{reindented}{e}{owner_indent}}}");
-            let mut out = String::with_capacity(source.len() + replacement.len());
-            out.push_str(&source[..body_span.start]);
-            out.push_str(&replacement);
-            out.push_str(&source[body_span.end..]);
-            return Ok(out);
-        }
-
-        let use_blank_line = matches!(
-            sym.kind,
-            SymbolKind::Impl | SymbolKind::Class | SymbolKind::Trait | SymbolKind::Module
-        );
-        let gap = if use_blank_line {
-            format!("{e}{e}")
-        } else {
-            e.to_string()
-        };
-
-        match position {
-            InsertPosition::Top => {
-                // Insert right after `{` and any immediate newline after `{`.
-                let mut insert_at = body_span.start + 1;
-                if source[insert_at..].starts_with("\r\n") {
-                    insert_at += 2;
-                } else if source[insert_at..].starts_with('\n') {
-                    insert_at += 1;
-                }
-                let mut out = String::with_capacity(source.len() + reindented.len() + 4);
-                out.push_str(&source[..insert_at]);
-                if insert_at == body_span.start + 1 {
-                    out.push_str(e);
-                }
-                out.push_str(&reindented);
-                out.push_str(&gap);
-                out.push_str(&source[insert_at..]);
-                Ok(out)
+    match lang.body_style() {
+        BodyStyle::Braced => {
+            let body_text = &source[body_span.start..body_span.end];
+            if !body_text.starts_with('{') || !body_text.ends_with('}') {
+                return Err(SympatchError::InvalidOperation {
+                    message: format!(
+                        "symbol '{}' body is not brace-delimited",
+                        sym.qualified_name
+                    ),
+                });
             }
-            InsertPosition::Bottom => {
-                let close_brace = body_span.end - 1;
-                let close_line_start = line_start_offset(source, close_brace);
-                let close_on_own_line = source[close_line_start..close_brace]
-                    .bytes()
-                    .all(|b| b == b' ' || b == b'\t');
+            let inner = &body_text[1..body_text.len() - 1];
+            let reindented = normalize_eol(&reindent_block(cleaned, &child_indent), eol);
 
-                if close_on_own_line {
-                    let before = &source[..close_line_start];
-                    let before_trimmed = before.trim_end_matches(['\r', '\n']);
-                    let mut out = String::with_capacity(source.len() + reindented.len() + 8);
-                    out.push_str(before_trimmed);
-                    out.push_str(&gap);
-                    out.push_str(&reindented);
-                    out.push_str(e);
-                    out.push_str(&source[close_line_start..]);
-                    Ok(out)
-                } else {
-                    // Single-line container like `impl Foo { fn a() {} }`
-                    let before = source[..close_brace].trim_end();
-                    let mut out = String::with_capacity(source.len() + reindented.len() + 8);
-                    out.push_str(before);
-                    out.push_str(e);
-                    out.push_str(&reindented);
-                    out.push_str(e);
-                    out.push_str(owner_indent);
-                    out.push_str(&source[close_brace..]);
-                    Ok(out)
-                }
-            }
-        }
-    } else {
-        // Python class/function container
-        let body_line_start = line_start_offset(source, body_span.start);
-        let existing_child_indent = if source[body_line_start..body_span.start]
-            .bytes()
-            .all(|b| b == b' ' || b == b'\t')
-            && body_span.start > body_line_start
-        {
-            &source[body_line_start..body_span.start]
-        } else {
-            child_indent.as_str()
-        };
-        let reindented = normalize_eol(&reindent_block(cleaned, existing_child_indent), eol);
-
-        match position {
-            InsertPosition::Top => {
-                let mut out = String::with_capacity(source.len() + reindented.len() + 4);
-                out.push_str(&source[..body_line_start]);
-                out.push_str(&reindented);
-                out.push_str(e);
-                out.push_str(e);
-                out.push_str(&source[body_line_start..]);
-                Ok(out)
-            }
-            InsertPosition::Bottom => {
-                let mut out = String::with_capacity(source.len() + reindented.len() + 4);
-                out.push_str(&source[..body_span.end]);
-                out.push_str(e);
-                out.push_str(e);
-                out.push_str(&reindented);
+            if inner.trim().is_empty() {
+                let replacement = format!("{{{e}{reindented}{e}{owner_indent}}}");
+                let mut out = String::with_capacity(source.len() + replacement.len());
+                out.push_str(&source[..body_span.start]);
+                out.push_str(&replacement);
                 out.push_str(&source[body_span.end..]);
-                Ok(out)
+                return Ok(out);
+            }
+
+            let use_blank_line = matches!(
+                sym.kind,
+                SymbolKind::Impl | SymbolKind::Class | SymbolKind::Trait | SymbolKind::Module
+            );
+            let gap = if use_blank_line {
+                format!("{e}{e}")
+            } else {
+                e.to_string()
+            };
+
+            match position {
+                InsertPosition::Top => {
+                    let mut insert_at = body_span.start + 1;
+                    if source[insert_at..].starts_with("\r\n") {
+                        insert_at += 2;
+                    } else if source[insert_at..].starts_with('\n') {
+                        insert_at += 1;
+                    }
+                    let mut out = String::with_capacity(source.len() + reindented.len() + 4);
+                    out.push_str(&source[..insert_at]);
+                    if insert_at == body_span.start + 1 {
+                        out.push_str(e);
+                    }
+                    out.push_str(&reindented);
+                    out.push_str(&gap);
+                    out.push_str(&source[insert_at..]);
+                    Ok(out)
+                }
+                InsertPosition::Bottom => {
+                    let close_brace = body_span.end - 1;
+                    let close_line_start = line_start_offset(source, close_brace);
+                    let close_on_own_line = source[close_line_start..close_brace]
+                        .bytes()
+                        .all(|b| b == b' ' || b == b'\t');
+
+                    if close_on_own_line {
+                        let before = &source[..close_line_start];
+                        let before_trimmed = before.trim_end_matches(['\r', '\n']);
+                        let mut out = String::with_capacity(source.len() + reindented.len() + 8);
+                        out.push_str(before_trimmed);
+                        out.push_str(&gap);
+                        out.push_str(&reindented);
+                        out.push_str(e);
+                        out.push_str(&source[close_line_start..]);
+                        Ok(out)
+                    } else {
+                        let before = source[..close_brace].trim_end();
+                        let mut out = String::with_capacity(source.len() + reindented.len() + 8);
+                        out.push_str(before);
+                        out.push_str(e);
+                        out.push_str(&reindented);
+                        out.push_str(e);
+                        out.push_str(owner_indent);
+                        out.push_str(&source[close_brace..]);
+                        Ok(out)
+                    }
+                }
             }
         }
+        BodyStyle::PythonIndent => {
+            let body_line_start = line_start_offset(source, body_span.start);
+            let existing_child_indent = if source[body_line_start..body_span.start]
+                .bytes()
+                .all(|b| b == b' ' || b == b'\t')
+                && body_span.start > body_line_start
+            {
+                &source[body_line_start..body_span.start]
+            } else {
+                child_indent.as_str()
+            };
+            let reindented = normalize_eol(&reindent_block(cleaned, existing_child_indent), eol);
+
+            match position {
+                InsertPosition::Top => {
+                    let mut out = String::with_capacity(source.len() + reindented.len() + 4);
+                    out.push_str(&source[..body_line_start]);
+                    out.push_str(&reindented);
+                    out.push_str(e);
+                    out.push_str(e);
+                    out.push_str(&source[body_line_start..]);
+                    Ok(out)
+                }
+                InsertPosition::Bottom => {
+                    let mut out = String::with_capacity(source.len() + reindented.len() + 4);
+                    out.push_str(&source[..body_span.end]);
+                    out.push_str(e);
+                    out.push_str(e);
+                    out.push_str(&reindented);
+                    out.push_str(&source[body_span.end..]);
+                    Ok(out)
+                }
+            }
+        }
+        BodyStyle::RubyEnd => {
+            let reindented = normalize_eol(&reindent_block(cleaned, &child_indent), eol);
+            let existing_inner = &source[body_span.start..body_span.end];
+            if existing_inner.trim().is_empty() {
+                let mut out = String::with_capacity(source.len() + reindented.len() + 4);
+                out.push_str(&source[..body_span.start]);
+                out.push_str(&reindented);
+                out.push_str(e);
+                out.push_str(&source[body_span.end..]);
+                return Ok(out);
+            }
+            match position {
+                InsertPosition::Top => {
+                    let mut out = String::with_capacity(source.len() + reindented.len() + 4);
+                    out.push_str(&source[..body_span.start]);
+                    out.push_str(&reindented);
+                    out.push_str(e);
+                    out.push_str(e);
+                    out.push_str(&source[body_span.start..]);
+                    Ok(out)
+                }
+                InsertPosition::Bottom => {
+                    let before_trimmed = source[..body_span.end].trim_end_matches(['\r', '\n']);
+                    let mut out = String::with_capacity(source.len() + reindented.len() + 4);
+                    out.push_str(before_trimmed);
+                    out.push_str(e);
+                    out.push_str(e);
+                    out.push_str(&reindented);
+                    out.push_str(e);
+                    out.push_str(&source[body_span.end..]);
+                    Ok(out)
+                }
+            }
+        }
+        BodyStyle::HtmlElement => {
+            let reindented = normalize_eol(&reindent_block(cleaned, &child_indent), eol);
+            let existing_inner = &source[body_span.start..body_span.end];
+            if existing_inner.trim().is_empty() {
+                let mut out = String::with_capacity(source.len() + reindented.len() + 8);
+                out.push_str(&source[..body_span.start]);
+                out.push_str(e);
+                out.push_str(&reindented);
+                out.push_str(e);
+                out.push_str(owner_indent);
+                out.push_str(&source[body_span.end..]);
+                return Ok(out);
+            }
+            match position {
+                InsertPosition::Top => {
+                    let mut insert_at = body_span.start;
+                    if source[insert_at..].starts_with("\r\n") {
+                        insert_at += 2;
+                    } else if source[insert_at..].starts_with('\n') {
+                        insert_at += 1;
+                    }
+                    let mut out = String::with_capacity(source.len() + reindented.len() + 4);
+                    out.push_str(&source[..insert_at]);
+                    if insert_at == body_span.start {
+                        out.push_str(e);
+                    }
+                    out.push_str(&reindented);
+                    out.push_str(e);
+                    out.push_str(&source[insert_at..]);
+                    Ok(out)
+                }
+                InsertPosition::Bottom => {
+                    let end_line_start = line_start_offset(source, body_span.end);
+                    let end_on_own_line = source[end_line_start..body_span.end]
+                        .bytes()
+                        .all(|b| b == b' ' || b == b'\t');
+                    if end_on_own_line {
+                        let before_trimmed =
+                            source[..end_line_start].trim_end_matches(['\r', '\n']);
+                        let mut out = String::with_capacity(source.len() + reindented.len() + 4);
+                        out.push_str(before_trimmed);
+                        out.push_str(e);
+                        out.push_str(&reindented);
+                        out.push_str(e);
+                        out.push_str(&source[end_line_start..]);
+                        Ok(out)
+                    } else {
+                        let before = source[..body_span.end].trim_end();
+                        let mut out = String::with_capacity(source.len() + reindented.len() + 8);
+                        out.push_str(before);
+                        out.push_str(e);
+                        out.push_str(&reindented);
+                        out.push_str(e);
+                        out.push_str(owner_indent);
+                        out.push_str(&source[body_span.end..]);
+                        Ok(out)
+                    }
+                }
+            }
+        }
+        BodyStyle::Section => Err(SympatchError::InvalidOperation {
+            message: format!(
+                "insert_inside is not supported for {} sections; use insert_after or replace_symbol",
+                lang.as_str()
+            ),
+        }),
     }
 }
 
@@ -897,6 +1042,8 @@ fn is_identifier_node_kind(kind: &str) -> bool {
             | "shorthand_property_identifier"
             | "shorthand_property_identifier_pattern"
             | "shorthand_field_identifier"
+            | "constant"
+            | "name"
     )
 }
 

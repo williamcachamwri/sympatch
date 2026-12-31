@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
 use crate::indent::{Eol, detect_eol, line_start_offset, normalize_eol, reindent_block};
-use crate::lang::{Language, check_syntax_errors, is_jsonc_path};
+use crate::lang::{Language, check_syntax_errors, is_jsonc_path, is_yaml_template};
 use crate::stats;
 
 /// Skip hook AST parsing on very large generated files (> 512 KiB).
@@ -273,9 +273,10 @@ fn evaluate_write_file(args: &Value) -> (PreToolUseOutput, HookMetrics) {
         }
     }
 
-    // Do not falsely reject JSONC comments in known JSONC config files (`tsconfig.json`, `plugin.json`, etc.).
-    let skip_jsonc_check = lang == Language::Json && is_jsonc_path(path_str);
-    if !skip_jsonc_check
+    // Do not falsely reject JSONC comments (`tsconfig.json`, `plugin.json`) or Helm/Jinja YAML templates.
+    let skip_syntax_check = (lang == Language::Json && is_jsonc_path(path_str))
+        || (lang == Language::Yaml && is_yaml_template(&final_content));
+    if !skip_syntax_check
         && let Ok(errors) = check_syntax_errors(&final_content, lang, path_str)
         && !errors.is_empty()
     {
@@ -475,7 +476,10 @@ fn heal_edit_pair(
         return Some((matched_slice.to_string(), healed_rep, HealKind::Indent));
     }
 
-    // 4. Unambiguous token-stream match (line-wrapping / formatter whitespace drift)
+    // 4. Unambiguous token-stream match (only for languages where inter-token newlines are insignificant)
+    if !lang.supports_token_stream_healing() {
+        return None;
+    }
     let token_match = find_unique_token_stream_slice(disk_source, target, lang)?;
     let healed_rep = format_replacement_for_slice(
         token_match.slice,
@@ -557,9 +561,46 @@ fn tokenize_with_spans(src: &str, lang: Language) -> Vec<TokenSpan> {
             continue;
         }
 
-        // Line comments: `//` (C-family/TS/JS/Go/Rust/JSON) or `#` (Python and TOML only).
-        let hash_comment_lang = matches!(lang, Language::Python | Language::Toml);
-        if b == b'/' && i + 1 < len && bytes[i + 1] == b'/' && !hash_comment_lang {
+        // Comments according to exact language rules (avoid treating `#` in Rust/C/C++/C#/CSS as comments).
+        let hash_comment_lang = matches!(
+            lang,
+            Language::Python
+                | Language::Toml
+                | Language::Yaml
+                | Language::Bash
+                | Language::Ruby
+                | Language::Php
+        );
+        let slash_line_comment_lang = matches!(
+            lang,
+            Language::Rust
+                | Language::TypeScript
+                | Language::Tsx
+                | Language::JavaScript
+                | Language::Jsx
+                | Language::Go
+                | Language::C
+                | Language::Cpp
+                | Language::Java
+                | Language::CSharp
+                | Language::Php
+                | Language::Json
+        );
+        let c_block_comment_lang = slash_line_comment_lang || lang == Language::Css;
+
+        // HTML comments `<!-- ... -->`.
+        if lang == Language::Html && b == b'<' && i + 3 < len && &bytes[i..i + 4] == b"<!--" {
+            let start = i;
+            i += 4;
+            while i + 2 < len && &bytes[i..i + 3] != b"-->" {
+                i += 1;
+            }
+            i = if i + 2 < len { i + 3 } else { len };
+            tokens.push(TokenSpan { start, end: i });
+            continue;
+        }
+
+        if b == b'/' && i + 1 < len && bytes[i + 1] == b'/' && slash_line_comment_lang {
             let start = i;
             i += 2;
             while i < len && bytes[i] != b'\n' && bytes[i] != b'\r' {
@@ -580,8 +621,8 @@ fn tokenize_with_spans(src: &str, lang: Language) -> Vec<TokenSpan> {
             continue;
         }
 
-        // Block comments `/* ... */` (non-Python, non-TOML).
-        if b == b'/' && i + 1 < len && bytes[i + 1] == b'*' && !hash_comment_lang {
+        // Block comments `/* ... */`.
+        if b == b'/' && i + 1 < len && bytes[i + 1] == b'*' && c_block_comment_lang {
             let start = i;
             i += 2;
             while i + 1 < len && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
@@ -593,7 +634,7 @@ fn tokenize_with_spans(src: &str, lang: Language) -> Vec<TokenSpan> {
         }
 
         // Python / TOML triple-quoted strings `"""..."""` or `'''...'''`.
-        if hash_comment_lang
+        if matches!(lang, Language::Python | Language::Toml)
             && (b == b'"' || b == b'\'')
             && i + 2 < len
             && bytes[i + 1] == b
