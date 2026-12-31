@@ -7,6 +7,7 @@ use std::process::ExitCode;
 use clap::{Parser, Subcommand, ValueEnum};
 use serde_json::json;
 
+use sympatch::compiler;
 use sympatch::diff;
 use sympatch::error::{Result, SympatchError};
 use sympatch::history;
@@ -20,6 +21,7 @@ use sympatch::merge::{
     patch_batch, patch_file, read_lines_from_file, read_symbol_slice_from_file,
 };
 use sympatch::patch::{InsertPosition, PatchOp};
+use sympatch::refactor;
 use sympatch::refs::{self, ProjectRenameRequest};
 use sympatch::stats;
 
@@ -99,6 +101,8 @@ enum Command {
         #[arg(long)]
         allow_syntax_errors: bool,
         #[arg(long)]
+        verify_compiler: bool,
+        #[arg(long)]
         json: bool,
     },
     /// Apply a JSON patch spec (single file or multi-file batch) from a file path or '-' for stdin.
@@ -108,6 +112,8 @@ enum Command {
         dry_run: bool,
         #[arg(long)]
         allow_syntax_errors: bool,
+        #[arg(long)]
+        verify_compiler: bool,
         #[arg(long)]
         json: bool,
     },
@@ -158,10 +164,21 @@ enum Command {
         #[arg(long)]
         json: bool,
     },
-    /// Find exact AST identifier references across a file or directory (skipping comments & strings).
+    /// Find exact AST identifier references across a file or directory (or opt into LSP semantic mode).
     Refs {
         path: PathBuf,
+        #[arg(default_value = "")]
         identifier: String,
+        #[arg(long)]
+        semantic: bool,
+        #[arg(long)]
+        file: Option<PathBuf>,
+        #[arg(long)]
+        line: Option<usize>,
+        #[arg(long)]
+        column: Option<usize>,
+        #[arg(long)]
+        timeout_ms: Option<u64>,
         #[arg(long)]
         max_results: Option<usize>,
         #[arg(long, default_value_t = 0)]
@@ -171,11 +188,21 @@ enum Command {
         #[arg(long)]
         json: bool,
     },
-    /// Atomically rename an exact AST identifier across a file or directory with one unified undo.
+    /// Atomically rename an exact AST identifier across a file or directory (or opt into LSP semantic rename).
     RenameProject {
         path: PathBuf,
         identifier: String,
         new_name: String,
+        #[arg(long)]
+        semantic: bool,
+        #[arg(long)]
+        file: Option<PathBuf>,
+        #[arg(long)]
+        line: Option<usize>,
+        #[arg(long)]
+        column: Option<usize>,
+        #[arg(long)]
+        timeout_ms: Option<u64>,
         #[arg(long)]
         max_files: Option<usize>,
         #[arg(long)]
@@ -184,6 +211,32 @@ enum Command {
         dry_run: bool,
         #[arg(long)]
         allow_syntax_errors: bool,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Atomically move a symbol (with leading docs/attributes) from one file to another.
+    MoveSymbol {
+        from_path: PathBuf,
+        to_path: PathBuf,
+        symbol: String,
+        #[arg(long)]
+        dry_run: bool,
+        #[arg(long)]
+        allow_syntax_errors: bool,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Detect likely unused imported bindings via structural Tree-sitter AST scanning.
+    UnusedImports {
+        path: PathBuf,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Run detected compiler check (cargo check / tsc / go vet) and return structured diagnostics.
+    Check {
+        path: PathBuf,
+        #[arg(long)]
+        timeout_ms: Option<u64>,
         #[arg(long)]
         json: bool,
     },
@@ -240,6 +293,7 @@ enum OpKind {
     RenameSymbol,
     EnsureImport,
     RemoveImport,
+    OrganizeImports,
     CreateFile,
     ReplaceLines,
 }
@@ -264,6 +318,9 @@ fn main() -> ExitCode {
             | Command::Recover { json: true, .. }
             | Command::Refs { json: true, .. }
             | Command::RenameProject { json: true, .. }
+            | Command::MoveSymbol { json: true, .. }
+            | Command::UnusedImports { json: true, .. }
+            | Command::Check { json: true, .. }
             | Command::Diff { json: true, .. }
             | Command::Impact { json: true, .. }
             | Command::Context { json: true, .. }
@@ -464,6 +521,7 @@ fn run(cli: Cli) -> Result<()> {
             idempotency_key,
             dry_run,
             allow_syntax_errors,
+            verify_compiler,
             json: as_json,
         } => {
             let resolved_content = match (content, content_file) {
@@ -499,6 +557,7 @@ fn run(cli: Cli) -> Result<()> {
                 base_symbol_hashes: BTreeMap::new(),
                 dry_run,
                 allow_syntax_errors,
+                verify_compiler,
                 idempotency_key,
             });
             match &res {
@@ -543,6 +602,7 @@ fn run(cli: Cli) -> Result<()> {
             spec,
             dry_run,
             allow_syntax_errors,
+            verify_compiler,
             json: as_json,
         } => {
             let raw = if spec == "-" {
@@ -573,6 +633,7 @@ fn run(cli: Cli) -> Result<()> {
                     })?;
                 batch.dry_run |= dry_run;
                 batch.allow_syntax_errors |= allow_syntax_errors;
+                batch.verify_compiler |= verify_compiler;
                 let res = patch_batch(&batch);
                 match &res {
                     Ok(r) => stats::record(|st| {
@@ -613,6 +674,7 @@ fn run(cli: Cli) -> Result<()> {
                     })?;
                 req.dry_run |= dry_run;
                 req.allow_syntax_errors |= allow_syntax_errors;
+                req.verify_compiler |= verify_compiler;
                 let res = patch_file(&req);
                 match &res {
                     Ok(r) => stats::record(|st| {
@@ -813,11 +875,53 @@ fn run(cli: Cli) -> Result<()> {
         Command::Refs {
             path,
             identifier,
+            semantic,
+            file,
+            line,
+            column,
+            timeout_ms,
             max_results,
             offset,
             no_gitignore,
             json: as_json,
         } => {
+            if semantic {
+                let target_file = file.unwrap_or_else(|| path.clone());
+                let root = if path.is_dir() {
+                    path.clone()
+                } else {
+                    target_file
+                        .parent()
+                        .map(PathBuf::from)
+                        .unwrap_or_else(|| PathBuf::from("."))
+                };
+                let (ln, col) = match (line, column) {
+                    (Some(l), Some(c)) => (l, c),
+                    _ => {
+                        return Err(SympatchError::InvalidOperation {
+                            message: "--semantic requires --line and --column (1-based)".into(),
+                        });
+                    }
+                };
+                let report = lsp::semantic_references(&root, &target_file, ln, col, timeout_ms)?;
+                if as_json {
+                    println!("{}", serde_json::to_string_pretty(&report).unwrap());
+                } else {
+                    println!(
+                        "sympatch refs (semantic via {}) {}:{} -> {} hit(s)",
+                        report.server, report.path, report.line, report.total_hits
+                    );
+                    for h in &report.hits {
+                        println!("  {}:{}:{}", h.path, h.line, h.column);
+                    }
+                }
+                return Ok(());
+            }
+            if identifier.is_empty() {
+                return Err(SympatchError::InvalidOperation {
+                    message: "provide an identifier or use --semantic --line N --column M".into(),
+                });
+            }
             let report = refs::find_references_paginated(
                 &path,
                 &identifier,
@@ -854,12 +958,60 @@ fn run(cli: Cli) -> Result<()> {
             path,
             identifier,
             new_name,
+            semantic,
+            file,
+            line,
+            column,
+            timeout_ms,
             max_files,
             no_gitignore,
             dry_run,
             allow_syntax_errors,
             json: as_json,
         } => {
+            if semantic {
+                let target_file = file.unwrap_or_else(|| path.clone());
+                let root = if path.is_dir() {
+                    path.clone()
+                } else {
+                    target_file
+                        .parent()
+                        .map(PathBuf::from)
+                        .unwrap_or_else(|| PathBuf::from("."))
+                };
+                let (ln, col) = match (line, column) {
+                    (Some(l), Some(c)) => (l, c),
+                    _ => {
+                        return Err(SympatchError::InvalidOperation {
+                            message: "--semantic requires --line and --column (1-based)".into(),
+                        });
+                    }
+                };
+                let preview = lsp::semantic_rename_preview(
+                    &root,
+                    &target_file,
+                    ln,
+                    col,
+                    &new_name,
+                    timeout_ms,
+                )?;
+                let res =
+                    lsp::apply_semantic_rename_preview(&preview, dry_run, allow_syntax_errors)?;
+                if as_json {
+                    println!("{}", serde_json::to_string_pretty(&res).unwrap());
+                } else {
+                    for (_, diff_str) in &res.diffs {
+                        if !diff_str.is_empty() {
+                            print!("{diff_str}");
+                        }
+                    }
+                    eprintln!(
+                        "sympatch rename-project (semantic via {}): {} edits across {} files, dry_run={}",
+                        res.server, res.total_edits, res.files_modified, res.dry_run
+                    );
+                }
+                return Ok(());
+            }
             let res = refs::rename_project(&ProjectRenameRequest {
                 root: path,
                 identifier,
@@ -885,6 +1037,81 @@ fn run(cli: Cli) -> Result<()> {
                     res.results.len(),
                     res.dry_run
                 );
+            }
+            Ok(())
+        }
+        Command::MoveSymbol {
+            from_path,
+            to_path,
+            symbol,
+            dry_run,
+            allow_syntax_errors,
+            json: as_json,
+        } => {
+            let res =
+                refactor::move_symbol(&from_path, &to_path, &symbol, dry_run, allow_syntax_errors)?;
+            if as_json {
+                println!("{}", serde_json::to_string_pretty(&res).unwrap());
+            } else {
+                print!("{}{}", res.from_diff, res.to_diff);
+                eprintln!(
+                    "sympatch move-symbol: {} ({} -> {}, dry_run={}, undo_id={})",
+                    res.symbol,
+                    res.from_path,
+                    res.to_path,
+                    res.dry_run,
+                    res.undo_id.as_deref().unwrap_or("-")
+                );
+            }
+            Ok(())
+        }
+        Command::UnusedImports {
+            path,
+            json: as_json,
+        } => {
+            let report = refactor::detect_unused_imports(&path)?;
+            if as_json {
+                println!("{}", serde_json::to_string_pretty(&report).unwrap());
+            } else {
+                println!(
+                    "sympatch unused-imports {} ({}, {} unused):",
+                    report.path,
+                    report.resolution_mode,
+                    report.unused.len()
+                );
+                for u in &report.unused {
+                    println!("  L{}: {}  ({})", u.line, u.binding, u.statement);
+                }
+            }
+            Ok(())
+        }
+        Command::Check {
+            path,
+            timeout_ms,
+            json: as_json,
+        } => {
+            let report = compiler::run_compiler_check(&path, timeout_ms)?;
+            if as_json {
+                println!("{}", serde_json::to_string_pretty(&report).unwrap());
+            } else {
+                println!(
+                    "sympatch check ({}, {} ms): success={}, errors={}, warnings={}",
+                    report.tool,
+                    report.duration_ms,
+                    report.success,
+                    report.error_count,
+                    report.warning_count
+                );
+                for d in &report.diagnostics {
+                    println!(
+                        "  [{}] {}: {}:{} {}",
+                        d.severity,
+                        d.code.as_deref().unwrap_or("-"),
+                        d.file,
+                        d.line,
+                        d.message
+                    );
+                }
             }
             Ok(())
         }
@@ -1076,6 +1303,7 @@ fn build_cli_op(
         OpKind::RemoveImport => PatchOp::RemoveImport {
             import: need_content(content)?,
         },
+        OpKind::OrganizeImports => PatchOp::OrganizeImports,
         OpKind::CreateFile => PatchOp::CreateFile {
             content: content.unwrap_or_default(),
         },

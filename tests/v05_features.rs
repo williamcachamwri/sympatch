@@ -138,6 +138,7 @@ fn create_file_and_replace_lines_work_atomically_in_batches_with_syntax_cas_and_
                 base_symbol_hashes: BTreeMap::new(),
                 dry_run: false,
                 allow_syntax_errors: false,
+                verify_compiler: false,
                 idempotency_key: None,
             },
             FilePatchRequest {
@@ -149,11 +150,13 @@ fn create_file_and_replace_lines_work_atomically_in_batches_with_syntax_cas_and_
                 base_symbol_hashes: BTreeMap::new(),
                 dry_run: false,
                 allow_syntax_errors: false,
+                verify_compiler: false,
                 idempotency_key: None,
             },
         ],
         dry_run: false,
         allow_syntax_errors: false,
+        verify_compiler: false,
         idempotency_key: None,
     })
     .unwrap_err();
@@ -189,6 +192,7 @@ fn create_file_and_replace_lines_work_atomically_in_batches_with_syntax_cas_and_
                 base_symbol_hashes: BTreeMap::new(),
                 dry_run: false,
                 allow_syntax_errors: false,
+                verify_compiler: false,
                 idempotency_key: None,
             },
             FilePatchRequest {
@@ -205,11 +209,13 @@ fn create_file_and_replace_lines_work_atomically_in_batches_with_syntax_cas_and_
                 base_symbol_hashes: BTreeMap::new(),
                 dry_run: false,
                 allow_syntax_errors: false,
+                verify_compiler: false,
                 idempotency_key: None,
             },
         ],
         dry_run: false,
         allow_syntax_errors: false,
+        verify_compiler: false,
         idempotency_key: None,
     })
     .unwrap();
@@ -236,6 +242,7 @@ fn create_file_and_replace_lines_work_atomically_in_batches_with_syntax_cas_and_
         base_symbol_hashes: BTreeMap::new(),
         dry_run: false,
         allow_syntax_errors: false,
+        verify_compiler: false,
         idempotency_key: None,
     })
     .unwrap_err();
@@ -254,6 +261,7 @@ fn create_file_and_replace_lines_work_atomically_in_batches_with_syntax_cas_and_
         base_symbol_hashes: BTreeMap::new(),
         dry_run: false,
         allow_syntax_errors: false,
+        verify_compiler: false,
         idempotency_key: None,
     })
     .unwrap_err();

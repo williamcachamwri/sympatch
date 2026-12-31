@@ -424,6 +424,7 @@ fn editing_symbol_a_never_mutates_symbol_b_or_comments() {
         base_symbol_hashes: BTreeMap::new(),
         dry_run: false,
         allow_syntax_errors: false,
+        verify_compiler: false,
         idempotency_key: None,
     })
     .unwrap();

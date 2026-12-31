@@ -10,6 +10,7 @@ use std::time::Duration;
 use serde::{Deserialize, Serialize};
 
 use crate::cache;
+use crate::compiler;
 use crate::error::{Result, SymbolConflictDetails, SympatchError};
 use crate::hash;
 use crate::history::{self, UndoFileSnapshot};
@@ -292,7 +293,7 @@ pub fn read_lines_from_file(
     )
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct FilePatchRequest {
     pub path: PathBuf,
     pub ops: Vec<PatchOp>,
@@ -306,6 +307,10 @@ pub struct FilePatchRequest {
     pub allow_syntax_errors: bool,
     #[serde(default)]
     pub idempotency_key: Option<String>,
+    /// When true, runs compiler diagnostics before & after commit and automatically rolls back
+    /// on any newly introduced compiler/type error (catches cross-symbol semantic conflicts).
+    #[serde(default)]
+    pub verify_compiler: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -328,7 +333,7 @@ pub struct FilePatchResult {
     pub diff: String,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct BatchPatchRequest {
     pub files: Vec<FilePatchRequest>,
     #[serde(default)]
@@ -337,6 +342,8 @@ pub struct BatchPatchRequest {
     pub allow_syntax_errors: bool,
     #[serde(default)]
     pub idempotency_key: Option<String>,
+    #[serde(default)]
+    pub verify_compiler: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -377,6 +384,11 @@ pub fn patch_file(req: &FilePatchRequest) -> Result<FilePatchResult> {
         let mut undo_id = None;
         let needs_write = planned.outcome.changed || !planned.existed_before;
         if !planned.dry_run && needs_write {
+            let baseline_compiler = if req.verify_compiler {
+                Some(compiler::run_compiler_check(&planned.path, None)?)
+            } else {
+                None
+            };
             let wal_tx = history::begin_wal_transaction(
                 vec![UndoFileSnapshot {
                     path: absolutize_path(&planned.path),
@@ -393,6 +405,44 @@ pub fn patch_file(req: &FilePatchRequest) -> Result<FilePatchResult> {
                     history::abort_wal_transaction(tx_id, true);
                 }
                 return Err(err);
+            }
+            if let Some(base_rep) = baseline_compiler {
+                let after_rep = compiler::run_compiler_check(&planned.path, None)?;
+                let cdiff = compiler::diff_compiler_diagnostics(
+                    &after_rep.tool,
+                    &base_rep.diagnostics,
+                    &after_rep.diagnostics,
+                );
+                if !cdiff.introduced_errors.is_empty() {
+                    let rb = if planned.existed_before {
+                        atomic_write_file(&planned.path, &planned.original_source)
+                    } else {
+                        fs::remove_file(&planned.path).map_err(|source| SympatchError::Io {
+                            path: planned.path.display().to_string(),
+                            source,
+                        })
+                    };
+                    let tx_label = wal_tx.clone().unwrap_or_else(|| "<no-wal>".into());
+                    if let Some(ref tx_id) = wal_tx {
+                        history::abort_wal_transaction(tx_id, rb.is_ok());
+                    }
+                    if rb.is_err() {
+                        return Err(SympatchError::RollbackFailed {
+                            tx_id: tx_label,
+                            rolled_back: Vec::new(),
+                            failed_paths: vec![planned.path.display().to_string()],
+                            reason: "compiler check failed and rollback write failed".into(),
+                        });
+                    }
+                    return Err(SympatchError::SemanticRegression {
+                        tool: cdiff.tool,
+                        diagnostics: cdiff
+                            .introduced_errors
+                            .into_iter()
+                            .map(|d| serde_json::to_value(d).unwrap())
+                            .collect(),
+                    });
+                }
             }
             undo_id = wal_tx.and_then(|tx_id| history::commit_wal_transaction(&tx_id));
         }
@@ -456,6 +506,13 @@ pub fn patch_batch(req: &BatchPatchRequest) -> Result<BatchPatchResult> {
             )?);
         }
 
+        let check_compiler = req.verify_compiler || req.files.iter().any(|f| f.verify_compiler);
+        let baseline_compiler = if check_compiler && !req.dry_run {
+            Some(compiler::run_compiler_check(&req.files[0].path, None)?)
+        } else {
+            None
+        };
+
         // Write durable `Prepared` WAL BEFORE modifying any target file.
         let wal_snapshots: Vec<UndoFileSnapshot> = plans
             .iter()
@@ -510,6 +567,57 @@ pub fn patch_batch(req: &BatchPatchRequest) -> Result<BatchPatchResult> {
                     return Err(err);
                 }
                 written_indices.push(idx);
+            }
+        }
+
+        if let Some(base_rep) = baseline_compiler
+            && !written_indices.is_empty()
+        {
+            let after_rep = compiler::run_compiler_check(&req.files[0].path, None)?;
+            let cdiff = compiler::diff_compiler_diagnostics(
+                &after_rep.tool,
+                &base_rep.diagnostics,
+                &after_rep.diagnostics,
+            );
+            if !cdiff.introduced_errors.is_empty() {
+                let mut rolled_back = Vec::new();
+                let mut failed_paths = Vec::new();
+                for &prev_idx in written_indices.iter().rev() {
+                    let prev = &plans[prev_idx];
+                    let rb_res = if prev.existed_before {
+                        atomic_write_file(&prev.path, &prev.original_source)
+                    } else {
+                        fs::remove_file(&prev.path).map_err(|source| SympatchError::Io {
+                            path: prev.path.display().to_string(),
+                            source,
+                        })
+                    };
+                    match rb_res {
+                        Ok(()) => rolled_back.push(prev.path.display().to_string()),
+                        Err(_) => failed_paths.push(prev.path.display().to_string()),
+                    }
+                }
+                let rollback_ok = failed_paths.is_empty();
+                let tx_label = wal_tx.clone().unwrap_or_else(|| "<no-wal>".into());
+                if let Some(ref tx_id) = wal_tx {
+                    history::abort_wal_transaction(tx_id, rollback_ok);
+                }
+                if !rollback_ok {
+                    return Err(SympatchError::RollbackFailed {
+                        tx_id: tx_label,
+                        rolled_back,
+                        failed_paths,
+                        reason: "batch compiler check failed and rollback was partial".into(),
+                    });
+                }
+                return Err(SympatchError::SemanticRegression {
+                    tool: cdiff.tool,
+                    diagnostics: cdiff
+                        .introduced_errors
+                        .into_iter()
+                        .map(|d| serde_json::to_value(d).unwrap())
+                        .collect(),
+                });
             }
         }
 
@@ -805,6 +913,7 @@ fn clear_op_hash(op: &PatchOp) -> PatchOp {
         },
         PatchOp::EnsureImport { import } => PatchOp::EnsureImport { import },
         PatchOp::RemoveImport { import } => PatchOp::RemoveImport { import },
+        PatchOp::OrganizeImports => PatchOp::OrganizeImports,
         PatchOp::CreateFile { content } => PatchOp::CreateFile { content },
         PatchOp::ReplaceLines {
             start_line,
@@ -867,6 +976,7 @@ mod tests {
                     dry_run: false,
                     allow_syntax_errors: false,
                     idempotency_key: None,
+                    verify_compiler: false,
                 })
             }));
         }
@@ -921,6 +1031,7 @@ mod tests {
             dry_run: false,
             allow_syntax_errors: false,
             idempotency_key: None,
+            verify_compiler: false,
         })
         .unwrap();
         assert!(!res_a.merged_concurrently);
@@ -938,6 +1049,7 @@ mod tests {
             dry_run: false,
             allow_syntax_errors: false,
             idempotency_key: None,
+            verify_compiler: false,
         })
         .unwrap_err();
 
@@ -979,6 +1091,7 @@ mod tests {
                     dry_run: false,
                     allow_syntax_errors: false,
                     idempotency_key: None,
+                    verify_compiler: false,
                 },
                 FilePatchRequest {
                     path: file_b.clone(),
@@ -992,11 +1105,13 @@ mod tests {
                     dry_run: false,
                     allow_syntax_errors: false,
                     idempotency_key: None,
+                    verify_compiler: false,
                 },
             ],
             dry_run: false,
             allow_syntax_errors: false,
             idempotency_key: None,
+            verify_compiler: false,
         })
         .unwrap_err();
 

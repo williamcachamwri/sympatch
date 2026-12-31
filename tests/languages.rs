@@ -64,6 +64,7 @@ volumes:
         base_symbol_hashes: BTreeMap::new(),
         dry_run: false,
         allow_syntax_errors: false,
+        verify_compiler: false,
         idempotency_key: None,
     })
     .unwrap();
@@ -80,6 +81,7 @@ volumes:
         base_symbol_hashes: BTreeMap::new(),
         dry_run: false,
         allow_syntax_errors: false,
+        verify_compiler: false,
         idempotency_key: None,
     })
     .unwrap();
@@ -250,6 +252,7 @@ Run `sympatch outline`.
         base_symbol_hashes: BTreeMap::new(),
         dry_run: false,
         allow_syntax_errors: false,
+        verify_compiler: false,
         idempotency_key: None,
     })
     .unwrap();
@@ -266,6 +269,7 @@ Run `sympatch outline`.
         base_symbol_hashes: BTreeMap::new(),
         dry_run: false,
         allow_syntax_errors: false,
+        verify_compiler: false,
         idempotency_key: None,
     })
     .unwrap();

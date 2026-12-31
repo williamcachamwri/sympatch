@@ -48,6 +48,7 @@ fn stress_32_concurrent_disjoint_writers_preserve_all_updates() {
                 base_symbol_hashes: BTreeMap::new(),
                 dry_run: false,
                 allow_syntax_errors: false,
+                verify_compiler: false,
                 idempotency_key: None,
             })
         }));
@@ -128,6 +129,7 @@ fn mixed_readers_disjoint_writers_and_same_symbol_racer_invariants() {
                 base_symbol_hashes: BTreeMap::new(),
                 dry_run: false,
                 allow_syntax_errors: false,
+                verify_compiler: false,
                 idempotency_key: None,
             })
         }));
@@ -151,6 +153,7 @@ fn mixed_readers_disjoint_writers_and_same_symbol_racer_invariants() {
                 base_symbol_hashes: BTreeMap::new(),
                 dry_run: false,
                 allow_syntax_errors: false,
+                verify_compiler: false,
                 idempotency_key: None,
             })
         }));
@@ -221,6 +224,7 @@ fn stress_32_thread_opposite_order_multi_file_batches_never_deadlock() {
                     base_symbol_hashes: BTreeMap::new(),
                     dry_run: false,
                     allow_syntax_errors: false,
+                    verify_compiler: false,
                     idempotency_key: None,
                 })
                 .collect();
@@ -229,6 +233,7 @@ fn stress_32_thread_opposite_order_multi_file_batches_never_deadlock() {
                 files: req_files,
                 dry_run: false,
                 allow_syntax_errors: false,
+                verify_compiler: false,
                 idempotency_key: None,
             })
         }));

@@ -82,6 +82,7 @@ pub enum PatchOp {
     RemoveImport {
         import: String,
     },
+    OrganizeImports,
     CreateFile {
         content: String,
     },
@@ -98,7 +99,10 @@ impl PatchOp {
     /// Returns true when the op is idempotent and commutative across concurrent file edits
     /// (does not target a specific symbol span or require an `expected_symbol_hash`).
     pub fn is_commutative(&self) -> bool {
-        matches!(self, Self::EnsureImport { .. } | Self::RemoveImport { .. })
+        matches!(
+            self,
+            Self::EnsureImport { .. } | Self::RemoveImport { .. } | Self::OrganizeImports
+        )
     }
 
     /// Returns the symbol query used for concurrency CAS validation.
@@ -113,7 +117,7 @@ impl PatchOp {
             | Self::DeleteSymbol { symbol, .. } => symbol,
             Self::RenameSymbol { symbol, scope, .. } => scope.as_deref().unwrap_or(symbol),
             Self::EnsureImport { import } | Self::RemoveImport { import } => import,
-            Self::CreateFile { .. } | Self::ReplaceLines { .. } => "",
+            Self::OrganizeImports | Self::CreateFile { .. } | Self::ReplaceLines { .. } => "",
         }
     }
 
@@ -153,6 +157,7 @@ impl PatchOp {
             } => expected_symbol_hash.as_deref(),
             Self::EnsureImport { .. }
             | Self::RemoveImport { .. }
+            | Self::OrganizeImports
             | Self::CreateFile { .. }
             | Self::ReplaceLines { .. } => None,
         }
@@ -459,6 +464,9 @@ fn apply_single_op(
         PatchOp::RemoveImport { import } => {
             return do_remove_import(source, lang, import, eol);
         }
+        PatchOp::OrganizeImports => {
+            return crate::refactor::organize_imports_in_source(source, lang);
+        }
         PatchOp::CreateFile { content } => {
             if !source.is_empty() {
                 return Err(SympatchError::InvalidOperation {
@@ -582,6 +590,7 @@ fn apply_single_op(
         ),
         PatchOp::EnsureImport { .. }
         | PatchOp::RemoveImport { .. }
+        | PatchOp::OrganizeImports
         | PatchOp::CreateFile { .. }
         | PatchOp::ReplaceLines { .. } => unreachable!(),
     }

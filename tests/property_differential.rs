@@ -81,6 +81,7 @@ proptest! {
             base_symbol_hashes: BTreeMap::new(),
             dry_run: true,
             allow_syntax_errors: false,
+            verify_compiler: false,
             idempotency_key: None,
         }).unwrap();
         prop_assert!(res.dry_run);

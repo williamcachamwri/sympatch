@@ -254,7 +254,7 @@ fn mcp_stdio_subprocess_full_protocol_and_conflict_flow() {
     assert_eq!(resps.len(), 10);
     assert_eq!(resps[0]["result"]["serverInfo"]["name"], "sympatch");
     assert_eq!(resps[1]["result"], json!({}));
-    assert_eq!(resps[2]["result"]["tools"].as_array().unwrap().len(), 12);
+    assert_eq!(resps[2]["result"]["tools"].as_array().unwrap().len(), 13);
 
     // Read returned both symbols
     let read_payload: Value =

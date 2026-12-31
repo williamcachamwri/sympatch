@@ -44,6 +44,7 @@ fn crlf_windows_file_stays_crlf_after_all_operations() {
         base_symbol_hashes: BTreeMap::new(),
         dry_run: false,
         allow_syntax_errors: false,
+        verify_compiler: false,
         idempotency_key: None,
     })
     .unwrap();
@@ -205,6 +206,7 @@ fn syntax_guard_leaves_disk_untouched_and_allows_explicit_override() {
         base_symbol_hashes: BTreeMap::new(),
         dry_run: false,
         allow_syntax_errors: false,
+        verify_compiler: false,
         idempotency_key: None,
     })
     .unwrap_err();
@@ -227,6 +229,7 @@ fn syntax_guard_leaves_disk_untouched_and_allows_explicit_override() {
         base_symbol_hashes: BTreeMap::new(),
         dry_run: false,
         allow_syntax_errors: true,
+        verify_compiler: false,
         idempotency_key: None,
     })
     .unwrap();
@@ -322,6 +325,7 @@ pub fn second(val: i32) -> i32 {
         base_symbol_hashes: BTreeMap::new(),
         dry_run: false,
         allow_syntax_errors: false,
+        verify_compiler: false,
         idempotency_key: None,
     })
     .unwrap();
@@ -339,6 +343,7 @@ pub fn second(val: i32) -> i32 {
         base_symbol_hashes: BTreeMap::new(),
         dry_run: false,
         allow_syntax_errors: false,
+        verify_compiler: false,
         idempotency_key: None,
     })
     .unwrap_err();
@@ -357,6 +362,7 @@ pub fn second(val: i32) -> i32 {
         base_symbol_hashes: BTreeMap::new(),
         dry_run: false,
         allow_syntax_errors: false,
+        verify_compiler: false,
         idempotency_key: None,
     })
     .unwrap();
@@ -394,6 +400,7 @@ fn stale_file_without_symbol_hash_and_deleted_symbol_conflict() {
         base_symbol_hashes: BTreeMap::new(),
         dry_run: false,
         allow_syntax_errors: false,
+        verify_compiler: false,
         idempotency_key: None,
     })
     .unwrap();
@@ -410,6 +417,7 @@ fn stale_file_without_symbol_hash_and_deleted_symbol_conflict() {
         base_symbol_hashes: BTreeMap::new(),
         dry_run: false,
         allow_syntax_errors: false,
+        verify_compiler: false,
         idempotency_key: None,
     })
     .unwrap_err();
@@ -427,6 +435,7 @@ fn stale_file_without_symbol_hash_and_deleted_symbol_conflict() {
         base_symbol_hashes: BTreeMap::new(),
         dry_run: false,
         allow_syntax_errors: false,
+        verify_compiler: false,
         idempotency_key: None,
     })
     .unwrap_err();
@@ -464,6 +473,7 @@ fn multi_op_sequence_touching_same_symbol_honors_initial_cas_hash() {
         base_symbol_hashes: BTreeMap::new(),
         dry_run: false,
         allow_syntax_errors: false,
+        verify_compiler: false,
         idempotency_key: None,
     })
     .unwrap();
@@ -632,6 +642,7 @@ fn dry_run_produces_unified_diff_without_modifying_disk() {
         base_symbol_hashes: BTreeMap::new(),
         dry_run: true,
         allow_syntax_errors: false,
+        verify_compiler: false,
         idempotency_key: None,
     })
     .unwrap();
@@ -715,6 +726,7 @@ fn multi_file_batch_opposite_lock_order_never_deadlocks() {
                         base_symbol_hashes: BTreeMap::new(),
                         dry_run: false,
                         allow_syntax_errors: false,
+                        verify_compiler: false,
                         idempotency_key: None,
                     },
                     FilePatchRequest {
@@ -728,11 +740,13 @@ fn multi_file_batch_opposite_lock_order_never_deadlocks() {
                         base_symbol_hashes: BTreeMap::new(),
                         dry_run: false,
                         allow_syntax_errors: false,
+                        verify_compiler: false,
                         idempotency_key: None,
                     },
                 ],
                 dry_run: false,
                 allow_syntax_errors: false,
+                verify_compiler: false,
                 idempotency_key: None,
             })
         });
@@ -758,6 +772,7 @@ fn multi_file_batch_opposite_lock_order_never_deadlocks() {
                         base_symbol_hashes: BTreeMap::new(),
                         dry_run: false,
                         allow_syntax_errors: false,
+                        verify_compiler: false,
                         idempotency_key: None,
                     },
                     FilePatchRequest {
@@ -771,11 +786,13 @@ fn multi_file_batch_opposite_lock_order_never_deadlocks() {
                         base_symbol_hashes: BTreeMap::new(),
                         dry_run: false,
                         allow_syntax_errors: false,
+                        verify_compiler: false,
                         idempotency_key: None,
                     },
                 ],
                 dry_run: false,
                 allow_syntax_errors: false,
+                verify_compiler: false,
                 idempotency_key: None,
             })
         });
@@ -1312,6 +1329,7 @@ opt-level = 3
         base_symbol_hashes: BTreeMap::new(),
         dry_run: false,
         allow_syntax_errors: false,
+        verify_compiler: false,
         idempotency_key: None,
     })
     .unwrap();
@@ -1329,6 +1347,7 @@ opt-level = 3
         base_symbol_hashes: BTreeMap::new(),
         dry_run: false,
         allow_syntax_errors: false,
+        verify_compiler: false,
         idempotency_key: None,
     })
     .unwrap();

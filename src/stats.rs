@@ -1,15 +1,96 @@
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 
 use crate::error::{Result, SympatchError};
+
+const MAX_LATENCY_SAMPLES: usize = 256;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LatencyBucketSummary {
+    pub count: usize,
+    pub p50_ms: f64,
+    pub p95_ms: f64,
+    pub p99_ms: f64,
+    pub max_ms: f64,
+}
+
+fn latency_store() -> &'static Mutex<BTreeMap<String, VecDeque<u64>>> {
+    static STORE: OnceLock<Mutex<BTreeMap<String, VecDeque<u64>>>> = OnceLock::new();
+    STORE.get_or_init(|| Mutex::new(BTreeMap::new()))
+}
+
+/// Record an in-process operation duration in microseconds into a bounded ring histogram.
+pub fn record_latency_us(op: &str, duration_us: u64) {
+    let mut store = latency_store().lock().unwrap_or_else(|e| e.into_inner());
+    let ring = store.entry(op.to_string()).or_default();
+    if ring.len() >= MAX_LATENCY_SAMPLES {
+        ring.pop_front();
+    }
+    ring.push_back(duration_us);
+}
+
+/// Snapshot P50/P95/P99/Max latency summaries per operation category.
+pub fn latency_summary() -> BTreeMap<String, LatencyBucketSummary> {
+    let store = latency_store().lock().unwrap_or_else(|e| e.into_inner());
+    let mut out = BTreeMap::new();
+    for (op, ring) in store.iter() {
+        if ring.is_empty() {
+            continue;
+        }
+        let mut sorted: Vec<u64> = ring.iter().copied().collect();
+        sorted.sort_unstable();
+        let n = sorted.len();
+        let pct = |p: f64| -> f64 {
+            let idx = ((p / 100.0) * n as f64).ceil() as usize;
+            let clamped = idx.saturating_sub(1).min(n - 1);
+            ((sorted[clamped] as f64 / 1000.0) * 1000.0).round() / 1000.0
+        };
+        out.insert(
+            op.clone(),
+            LatencyBucketSummary {
+                count: n,
+                p50_ms: pct(50.0),
+                p95_ms: pct(95.0),
+                p99_ms: pct(99.0),
+                max_ms: ((sorted[n - 1] as f64 / 1000.0) * 1000.0).round() / 1000.0,
+            },
+        );
+    }
+    out
+}
+
+/// Emit a single-line structured JSON log event strictly to `stderr` (never `stdout`)
+/// when `SYMPATCH_LOG` is set (`info` or `debug`). Never logs raw source code.
+pub fn emit_structured_log(event: &serde_json::Value) {
+    let Ok(lvl) = std::env::var("SYMPATCH_LOG") else {
+        return;
+    };
+    let t = lvl.trim();
+    if t.is_empty() || t.eq_ignore_ascii_case("off") || t == "0" {
+        return;
+    }
+    let ts_ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0);
+    let mut obj = match event.as_object() {
+        Some(m) => m.clone(),
+        None => serde_json::Map::new(),
+    };
+    obj.insert("ts_ms".into(), serde_json::Value::from(ts_ms));
+    let mut stderr = std::io::stderr().lock();
+    let _ = serde_json::to_writer(&mut stderr, &serde_json::Value::Object(obj));
+    let _ = stderr.write_all(b"\n");
+    let _ = stderr.flush();
+}
 
 static STATS_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 

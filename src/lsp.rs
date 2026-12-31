@@ -1,17 +1,24 @@
+use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::mpsc;
+use std::sync::{Mutex, OnceLock, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use crate::error::{Result, SympatchError};
-use crate::lang::Language;
+use crate::error::{Result, SympatchError, diff_syntax_diagnostics};
+use crate::hash;
+use crate::history::{self, UndoFileSnapshot};
+use crate::lang::{Language, check_syntax_errors, is_jsonc_path, is_yaml_template};
+use crate::merge::{absolutize_path, atomic_write_file, with_path_locks};
+use crate::patch::make_unified_diff;
 
 pub const DEFAULT_LSP_TIMEOUT_MS: u64 = 15_000;
+pub const DEFAULT_LSP_IDLE_SECS: u64 = 120;
+pub const MAX_POOLED_LSP_SESSIONS: usize = 4;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct LspServerSpec {
@@ -194,12 +201,15 @@ fn lsp_language_id(lang: Language) -> &'static str {
     }
 }
 
-/// Minimal, zero-dependency synchronous LSP stdio client with strict timeout & orphan cleanup.
+/// Minimal, zero-dependency synchronous LSP stdio client with strict timeout,
+/// document version tracking (`didOpen` / `didChange`), and orphan cleanup.
 pub struct LspSession {
     child: Child,
     rx: mpsc::Receiver<Value>,
     next_id: i64,
     server_name: String,
+    doc_versions: HashMap<String, i32>,
+    last_used: Instant,
 }
 
 impl LspSession {
@@ -238,6 +248,8 @@ impl LspSession {
             rx,
             next_id: 1,
             server_name: cmd.to_string(),
+            doc_versions: HashMap::new(),
+            last_used: Instant::now(),
         };
 
         let root_uri = path_to_file_uri(root);
@@ -347,18 +359,39 @@ impl LspSession {
             source,
         })?;
         let uri = path_to_file_uri(path);
-        self.notify(
-            "textDocument/didOpen",
-            json!({
-                "textDocument": {
-                    "uri": uri,
-                    "languageId": lsp_language_id(lang),
-                    "version": 1,
-                    "text": text
-                }
-            }),
-        )?;
+        self.last_used = Instant::now();
+        if let Some(ver) = self.doc_versions.get_mut(&uri) {
+            *ver += 1;
+            let next_ver = *ver;
+            self.notify(
+                "textDocument/didChange",
+                json!({
+                    "textDocument": {
+                        "uri": uri,
+                        "version": next_ver
+                    },
+                    "contentChanges": [{ "text": text }]
+                }),
+            )?;
+        } else {
+            self.doc_versions.insert(uri.clone(), 1);
+            self.notify(
+                "textDocument/didOpen",
+                json!({
+                    "textDocument": {
+                        "uri": uri,
+                        "languageId": lsp_language_id(lang),
+                        "version": 1,
+                        "text": text
+                    }
+                }),
+            )?;
+        }
         Ok(uri)
+    }
+
+    pub fn is_alive(&mut self) -> bool {
+        matches!(self.child.try_wait(), Ok(None))
     }
 
     pub fn references(
@@ -570,7 +603,107 @@ fn read_lsp_frame<R: BufRead>(reader: &mut R) -> std::io::Result<Option<Value>> 
         .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))
 }
 
-/// High-level semantic references helper that lazily launches the configured LSP backend.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SemanticRenameApplyResult {
+    pub resolution_mode: String,
+    pub server: String,
+    pub new_name: String,
+    pub dry_run: bool,
+    pub files_modified: usize,
+    pub total_edits: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub undo_id: Option<String>,
+    pub diffs: Vec<(String, String)>,
+}
+
+type LspPoolKey = (PathBuf, Language, String, Vec<String>);
+
+fn lsp_pool() -> &'static Mutex<HashMap<LspPoolKey, LspSession>> {
+    static POOL: OnceLock<Mutex<HashMap<LspPoolKey, LspSession>>> = OnceLock::new();
+    POOL.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn idle_timeout() -> Duration {
+    let secs = std::env::var("SYMPATCH_LSP_IDLE_SECS")
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .unwrap_or(DEFAULT_LSP_IDLE_SECS)
+        .clamp(5, 3600);
+    Duration::from_secs(secs)
+}
+
+/// Evict any idle or exited LSP sessions from the shared lazy pool.
+pub fn evict_idle_sessions() -> usize {
+    let ttl = idle_timeout();
+    let now = Instant::now();
+    let mut pool = lsp_pool().lock().unwrap_or_else(|e| e.into_inner());
+    let before = pool.len();
+    pool.retain(|_, sess| sess.is_alive() && now.duration_since(sess.last_used) < ttl);
+    before.saturating_sub(pool.len())
+}
+
+/// Shut down all pooled LSP servers cleanly (called on MCP EOF to prevent orphan processes).
+pub fn shutdown_all_sessions() {
+    let mut pool = lsp_pool().lock().unwrap_or_else(|e| e.into_inner());
+    pool.clear();
+}
+
+/// Execute `f` with a lazily initialized, reusable LSP session for `(root, lang)`.
+pub fn with_pooled_session<T>(
+    root: &Path,
+    lang: Language,
+    timeout_ms: u64,
+    f: impl FnOnce(&mut LspSession) -> Result<T>,
+) -> Result<T> {
+    let spec = discover_lsp_server(lang).ok_or_else(|| SympatchError::SemanticUnavailable {
+        language: lang.as_str().into(),
+        reason: "no LSP server mapping defined for this language".into(),
+    })?;
+    if !spec.available {
+        return Err(SympatchError::SemanticUnavailable {
+            language: lang.as_str().into(),
+            reason: format!("LSP binary '{}' not found on PATH", spec.command),
+        });
+    }
+    let cmd_str = spec
+        .resolved_path
+        .as_deref()
+        .unwrap_or(&spec.command)
+        .to_string();
+    let key: LspPoolKey = (
+        absolutize_path(root),
+        lang,
+        cmd_str.clone(),
+        spec.args.clone(),
+    );
+    let mut pool = lsp_pool().lock().unwrap_or_else(|e| e.into_inner());
+    let ttl = idle_timeout();
+    let now = Instant::now();
+    pool.retain(|_, s| s.is_alive() && now.duration_since(s.last_used) < ttl);
+
+    if !pool.contains_key(&key) {
+        if pool.len() >= MAX_POOLED_LSP_SESSIONS
+            && let Some(oldest_key) = pool
+                .iter()
+                .min_by_key(|(_, s)| s.last_used)
+                .map(|(k, _)| k.clone())
+        {
+            pool.remove(&oldest_key);
+        }
+        let session = LspSession::spawn(&cmd_str, &spec.args, root, timeout_ms)?;
+        pool.insert(key.clone(), session);
+    }
+
+    let sess = pool.get_mut(&key).unwrap();
+    sess.last_used = Instant::now();
+    let res = f(sess);
+    if res.is_err() && !sess.is_alive() {
+        pool.remove(&key);
+    }
+    res
+}
+
+/// High-level semantic references helper backed by the shared lazy LSP pool.
 /// Returns `SemanticUnavailable` if no backend is installed (never fakes semantic results).
 pub fn semantic_references(
     root: &Path,
@@ -582,23 +715,13 @@ pub fn semantic_references(
     let lang = Language::from_path(file).ok_or_else(|| SympatchError::UnsupportedLanguage {
         path: file.display().to_string(),
     })?;
-    let spec = discover_lsp_server(lang).ok_or_else(|| SympatchError::SemanticUnavailable {
-        language: lang.as_str().into(),
-        reason: "no LSP server mapping defined for this language".into(),
-    })?;
-    if !spec.available {
-        return Err(SympatchError::SemanticUnavailable {
-            language: lang.as_str().into(),
-            reason: format!("LSP binary '{}' not found on PATH", spec.command),
-        });
-    }
-    let cmd = spec.resolved_path.as_deref().unwrap_or(&spec.command);
     let timeout = timeout_ms.unwrap_or(DEFAULT_LSP_TIMEOUT_MS);
-    let mut session = LspSession::spawn(cmd, &spec.args, root, timeout)?;
-    session.references(file, lang, line_1based, col_1based, timeout)
+    with_pooled_session(root, lang, timeout, |sess| {
+        sess.references(file, lang, line_1based, col_1based, timeout)
+    })
 }
 
-/// High-level semantic rename preview via optional LSP backend.
+/// High-level semantic rename preview backed by the shared lazy LSP pool.
 pub fn semantic_rename_preview(
     root: &Path,
     file: &Path,
@@ -610,18 +733,192 @@ pub fn semantic_rename_preview(
     let lang = Language::from_path(file).ok_or_else(|| SympatchError::UnsupportedLanguage {
         path: file.display().to_string(),
     })?;
-    let spec = discover_lsp_server(lang).ok_or_else(|| SympatchError::SemanticUnavailable {
-        language: lang.as_str().into(),
-        reason: "no LSP server mapping defined for this language".into(),
-    })?;
-    if !spec.available {
-        return Err(SympatchError::SemanticUnavailable {
-            language: lang.as_str().into(),
-            reason: format!("LSP binary '{}' not found on PATH", spec.command),
+    let timeout = timeout_ms.unwrap_or(DEFAULT_LSP_TIMEOUT_MS);
+    with_pooled_session(root, lang, timeout, |sess| {
+        sess.rename_preview(file, lang, line_1based, col_1based, new_name, timeout)
+    })
+}
+
+/// Atomically apply an LSP `SemanticRenamePreview` WorkspaceEdit across disk with canonical
+/// locking, differential syntax checks, durable WAL journaling, rollback, and one unified undo_id.
+pub fn apply_semantic_rename_preview(
+    preview: &SemanticRenamePreview,
+    dry_run: bool,
+    allow_syntax_errors: bool,
+) -> Result<SemanticRenameApplyResult> {
+    if preview.files.is_empty() {
+        return Ok(SemanticRenameApplyResult {
+            resolution_mode: preview.resolution_mode.clone(),
+            server: preview.server.clone(),
+            new_name: preview.new_name.clone(),
+            dry_run,
+            files_modified: 0,
+            total_edits: 0,
+            undo_id: None,
+            diffs: Vec::new(),
         });
     }
-    let cmd = spec.resolved_path.as_deref().unwrap_or(&spec.command);
-    let timeout = timeout_ms.unwrap_or(DEFAULT_LSP_TIMEOUT_MS);
-    let mut session = LspSession::spawn(cmd, &spec.args, root, timeout)?;
-    session.rename_preview(file, lang, line_1based, col_1based, new_name, timeout)
+
+    let paths: Vec<PathBuf> = preview
+        .files
+        .iter()
+        .map(|f| PathBuf::from(&f.path))
+        .collect();
+    with_path_locks(&paths, || {
+        struct Planned {
+            path: PathBuf,
+            original: String,
+            patched: String,
+            before_hash: String,
+            after_hash: String,
+            diff: String,
+            edit_count: usize,
+        }
+
+        let mut plans = Vec::with_capacity(preview.files.len());
+        for fe in &preview.files {
+            let p = PathBuf::from(&fe.path);
+            let original = std::fs::read_to_string(&p).map_err(|source| SympatchError::Io {
+                path: fe.path.clone(),
+                source,
+            })?;
+            let patched = apply_line_col_edits(&original, &fe.edits)?;
+            if let Some(lang) = Language::from_path(&p) {
+                let skip = (lang == Language::Json && is_jsonc_path(&fe.path))
+                    || (lang == Language::Yaml && is_yaml_template(&patched));
+                if !allow_syntax_errors && !skip {
+                    let after_err = check_syntax_errors(&patched, lang, &fe.path)?;
+                    if !after_err.is_empty() {
+                        let before_err = check_syntax_errors(&original, lang, &fe.path)?;
+                        let diff = diff_syntax_diagnostics(&before_err, &after_err);
+                        if !diff.introduced.is_empty() {
+                            return Err(SympatchError::SyntaxErrorIntroduced {
+                                path: fe.path.clone(),
+                                errors: diff.introduced,
+                            });
+                        }
+                    }
+                }
+            }
+            let before_hash = hash::file_hash(&original);
+            let after_hash = hash::file_hash(&patched);
+            let diff = make_unified_diff(&original, &patched, &fe.path);
+            plans.push(Planned {
+                path: p,
+                original,
+                patched,
+                before_hash,
+                after_hash,
+                diff,
+                edit_count: fe.edits.len(),
+            });
+        }
+
+        let mut undo_id = None;
+        if !dry_run {
+            let snaps: Vec<UndoFileSnapshot> = plans
+                .iter()
+                .map(|pl| UndoFileSnapshot {
+                    path: absolutize_path(&pl.path),
+                    before_hash: pl.before_hash.clone(),
+                    after_hash: pl.after_hash.clone(),
+                    before_content: pl.original.clone(),
+                    after_content: Some(pl.patched.clone()),
+                    existed_before: true,
+                })
+                .collect();
+            let wal_tx = history::begin_wal_transaction(snaps, None);
+            let mut written: Vec<usize> = Vec::new();
+            for (idx, pl) in plans.iter().enumerate() {
+                if let Err(err) = atomic_write_file(&pl.path, &pl.patched) {
+                    let mut rolled_back = Vec::new();
+                    let mut failed_paths = Vec::new();
+                    for &prev in written.iter().rev() {
+                        match atomic_write_file(&plans[prev].path, &plans[prev].original) {
+                            Ok(()) => rolled_back.push(plans[prev].path.display().to_string()),
+                            Err(_) => failed_paths.push(plans[prev].path.display().to_string()),
+                        }
+                    }
+                    let ok = failed_paths.is_empty();
+                    let tx_label = wal_tx.clone().unwrap_or_else(|| "<no-wal>".into());
+                    if let Some(ref tx_id) = wal_tx {
+                        history::abort_wal_transaction(tx_id, ok);
+                    }
+                    if !ok {
+                        return Err(SympatchError::RollbackFailed {
+                            tx_id: tx_label,
+                            rolled_back,
+                            failed_paths,
+                            reason: format!("semantic rename failed ({err}) and rollback failed"),
+                        });
+                    }
+                    return Err(err);
+                }
+                written.push(idx);
+            }
+            undo_id = wal_tx.and_then(|tx| history::commit_wal_transaction(&tx));
+        }
+
+        let total_edits = plans.iter().map(|p| p.edit_count).sum();
+        let files_modified = if dry_run { 0 } else { plans.len() };
+        let diffs = plans
+            .into_iter()
+            .map(|p| (p.path.display().to_string(), p.diff))
+            .collect();
+        Ok(SemanticRenameApplyResult {
+            resolution_mode: preview.resolution_mode.clone(),
+            server: preview.server.clone(),
+            new_name: preview.new_name.clone(),
+            dry_run,
+            files_modified,
+            total_edits,
+            undo_id,
+            diffs,
+        })
+    })
+}
+
+fn line_col_to_byte(source: &str, line_1based: usize, col_1based: usize) -> usize {
+    let target_line = line_1based.saturating_sub(1);
+    let target_col = col_1based.saturating_sub(1);
+    let mut cur_line = 0usize;
+    let mut line_start = 0usize;
+    for (idx, b) in source.bytes().enumerate() {
+        if cur_line == target_line {
+            line_start = idx;
+            break;
+        }
+        if b == b'\n' {
+            cur_line += 1;
+            line_start = idx + 1;
+        }
+    }
+    let rest = &source[line_start..];
+    let mut off = 0usize;
+    let mut utf16_seen = 0usize;
+    for ch in rest.chars() {
+        if utf16_seen >= target_col || ch == '\n' {
+            break;
+        }
+        off += ch.len_utf8();
+        utf16_seen += ch.len_utf16();
+    }
+    (line_start + off).min(source.len())
+}
+
+fn apply_line_col_edits(source: &str, edits: &[SemanticTextEdit]) -> Result<String> {
+    let mut byte_edits: Vec<(usize, usize, &str)> = edits
+        .iter()
+        .map(|e| {
+            let s = line_col_to_byte(source, e.start_line, e.start_column);
+            let en = line_col_to_byte(source, e.end_line, e.end_column);
+            (s, en.max(s), e.new_text.as_str())
+        })
+        .collect();
+    byte_edits.sort_by_key(|(s, _, _)| std::cmp::Reverse(*s));
+    let mut out = source.to_string();
+    for (s, en, rep) in byte_edits {
+        out.replace_range(s..en, rep);
+    }
+    Ok(out)
 }

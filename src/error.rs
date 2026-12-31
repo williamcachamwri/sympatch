@@ -161,6 +161,12 @@ pub enum SympatchError {
     #[error("semantic backend unavailable for {language}: {reason}")]
     SemanticUnavailable { language: String, reason: String },
 
+    #[error("patch introduced {} new compiler/semantic diagnostic(s) and was rolled back", diagnostics.len())]
+    SemanticRegression {
+        tool: String,
+        diagnostics: Vec<serde_json::Value>,
+    },
+
     #[error("operation '{operation}' timed out after {timeout_ms} ms")]
     Timeout { operation: String, timeout_ms: u64 },
 
@@ -322,6 +328,16 @@ impl SympatchError {
                 details: Some(serde_json::json!({
                     "language": language,
                     "reason": reason,
+                })),
+            },
+            Self::SemanticRegression { tool, diagnostics } => ErrorPayload {
+                code: "SEMANTIC_REGRESSION".into(),
+                message: self.to_string(),
+                retryable: false,
+                recovery_hint: Some("Fix the newly introduced compiler/type errors in details.diagnostics (including signature or caller mismatches); disk changes were rolled back.".into()),
+                details: Some(serde_json::json!({
+                    "tool": tool,
+                    "diagnostics": diagnostics,
                 })),
             },
             Self::Timeout {

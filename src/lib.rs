@@ -1,4 +1,5 @@
 pub mod cache;
+pub mod compiler;
 pub mod diff;
 pub mod error;
 pub mod hash;
@@ -11,5 +12,6 @@ pub mod lsp;
 pub mod mcp;
 pub mod merge;
 pub mod patch;
+pub mod refactor;
 pub mod refs;
 pub mod stats;

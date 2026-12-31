@@ -1,4 +1,4 @@
-# Language Capability Matrix (`sympatch` v0.6.0)
+# Language Capability Matrix (`sympatch` v0.7.0)
 
 Every capability listed below is backed by automated tests in `tests/`. `sympatch` separates **structural AST guarantees** (Tree-sitter / TOML / YAML / Markdown parsers bundled in the binary) from **semantic type-checked guarantees** (optional external LSP servers).
 
@@ -25,6 +25,6 @@ Every capability listed below is backed by automated tests in `tests/`. `sympatc
 
 ## Honest Boundaries
 
-1. **Structural AST vs Semantic LSP**: Built-in `refs`, `rename_symbol`, `rename_project`, `diff`, and `impact` operate on Tree-sitter AST nodes (`resolution_mode: "structural_ast"`). They skip comments, string literals, and partial identifier substrings, but they do **not** run a compiler type-checker (e.g., two unrelated types defining a method named `run` both appear in AST `refs("run")` with their distinct `enclosing_symbol` paths). Use the optional external LSP backend (`src/lsp.rs`, inspectable via `sympatch lsp-check`) when type-checked resolution is required; if unavailable, `sympatch` returns `SEMANTIC_UNAVAILABLE` rather than faking semantic results.
+1. **Structural AST vs Semantic LSP & Compiler Check**: Built-in `refs`, `rename_symbol`, `rename_project`, `diff`, `unused_imports`, and `impact` default to Tree-sitter AST nodes (`resolution_mode: "structural_ast"`). They skip comments, string literals, and partial identifier substrings, but do **not** run a compiler type-checker. For type-checked semantics, opt into `--semantic` / `semantic: true` (backed by the shared lazy LSP pool in `src/lsp.rs`, inspectable via `sympatch lsp-check`) or `--verify-compiler` / `verify_compiler: true` (`cargo check --message-format=json`, `tsc --noEmit`, `go vet`, or `SYMPATCH_COMPILER_CMD`, with automatic WAL rollback on `SEMANTIC_REGRESSION`). If an external LSP server is unavailable, `sympatch` returns `SEMANTIC_UNAVAILABLE` rather than faking semantic results.
 2. **Crash Recovery Scope**: `sympatch` writes a BLAKE3-checksummed `Prepared` WAL entry (`sync_all`) before modifying target files and supports recovery (`sympatch recover` / `sympatch_recover`) for partial mid-batch crashes. On ordinary filesystems without kernel-level multi-file atomic rename, multi-file visibility during commit is crash-recoverable (rollback or promote on recovery), not hardware-atomic across files simultaneously.
 3. **Hook Policy Scope**: `SYMPATCH_HOOK_POLICY=strict` denies unvalidated edits passing through the `PreToolUse` hook (e.g., files over `SYMPATCH_MAX_FILE_BYTES`), but cannot intercept edits executed outside the agent's hook path (such as shell scripts).
