@@ -507,13 +507,14 @@ fn run(cli: Cli) -> Result<()> {
                     s.batch_calls, s.batch_files_modified
                 );
                 println!(
-                    "  hook:    {} calls | {} healed (eol={}, indent={}, tokens={}) | {} syntax blocked",
+                    "  hook:    {} calls | {} healed (eol={}, indent={}, tokens={}) | {} syntax blocked | {} large/minified skipped",
                     s.hook_calls,
                     report.total_hook_heals,
                     s.hook_healed_eol,
                     s.hook_healed_indent,
                     s.hook_healed_tokens,
-                    s.hook_syntax_blocked
+                    s.hook_syntax_blocked,
+                    s.hook_skipped_large
                 );
             }
             Ok(())

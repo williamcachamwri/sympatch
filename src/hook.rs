@@ -6,8 +6,13 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
 use crate::indent::{Eol, detect_eol, line_start_offset, normalize_eol, reindent_block};
-use crate::lang::{Language, find_syntax_errors, parse_source};
+use crate::lang::{Language, check_syntax_errors, is_jsonc_path};
 use crate::stats;
+
+/// Skip hook AST parsing on very large generated files (> 512 KiB).
+pub const MAX_HOOK_FILE_BYTES: u64 = 512 * 1024;
+/// Skip hook AST parsing on minified bundles (any single line > 8 KiB).
+pub const MAX_SINGLE_LINE_BYTES: usize = 8 * 1024;
 
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -39,6 +44,7 @@ pub struct HookMetrics {
     pub healed_eol: u64,
     pub healed_indent: u64,
     pub healed_tokens: u64,
+    pub skipped_large: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -79,28 +85,38 @@ impl PreToolUseOutput {
 pub fn run_pre_tool_use_stdio() -> io::Result<()> {
     let mut buf = String::new();
     io::stdin().read_to_string(&mut buf)?;
-    let (output, metrics) = evaluate_pre_tool_use_json_with_metrics(&buf);
-    if metrics.syntax_blocked
+    let parsed_tool = serde_json::from_str::<PreToolUseInput>(&buf)
+        .ok()
+        .and_then(|i| i.tool_call);
+
+    let (output, metrics) = match &parsed_tool {
+        Some(tc) => evaluate_tool_call_with_metrics(tc),
+        None => (PreToolUseOutput::allow(), HookMetrics::default()),
+    };
+
+    let should_record = metrics.syntax_blocked
         || metrics.healed_eol > 0
         || metrics.healed_indent > 0
         || metrics.healed_tokens > 0
-    {
+        || metrics.skipped_large
+        || parsed_tool.as_ref().is_some_and(is_guarded_file_tool);
+
+    if should_record {
+        let recorded_name = parsed_tool.map(|tc| tc.name);
         stats::record(|s| {
             s.hook_calls += 1;
             if metrics.syntax_blocked {
                 s.hook_syntax_blocked += 1;
             }
+            if metrics.skipped_large {
+                s.hook_skipped_large += 1;
+            }
             s.hook_healed_eol += metrics.healed_eol;
             s.hook_healed_indent += metrics.healed_indent;
             s.hook_healed_tokens += metrics.healed_tokens;
-        });
-    } else if serde_json::from_str::<PreToolUseInput>(&buf)
-        .ok()
-        .and_then(|i| i.tool_call)
-        .is_some_and(|tc| is_guarded_file_tool(&tc))
-    {
-        stats::record(|s| {
-            s.hook_calls += 1;
+            if let Some(name) = recorded_name {
+                s.hook_tool_names.insert(name);
+            }
         });
     }
 
@@ -194,6 +210,24 @@ fn extract_path(args: &Value) -> Option<&str> {
     get_key(args, &["Path", "path", "TargetFile", "targetFile"]).and_then(|(_, v)| v.as_str())
 }
 
+/// Returns true if `source` exceeds the size cap or looks like a minified single-line bundle.
+pub fn is_too_large_or_minified(source: &str) -> bool {
+    if source.len() as u64 > MAX_HOOK_FILE_BYTES {
+        return true;
+    }
+    let bytes = source.as_bytes();
+    let mut line_start = 0usize;
+    for (i, &b) in bytes.iter().enumerate() {
+        if b == b'\n' {
+            if i - line_start > MAX_SINGLE_LINE_BYTES {
+                return true;
+            }
+            line_start = i + 1;
+        }
+    }
+    bytes.len() - line_start > MAX_SINGLE_LINE_BYTES
+}
+
 fn evaluate_write_file(args: &Value) -> (PreToolUseOutput, HookMetrics) {
     let mut metrics = HookMetrics::default();
     let Some(path_str) = extract_path(args) else {
@@ -220,9 +254,15 @@ fn evaluate_write_file(args: &Value) -> (PreToolUseOutput, HookMetrics) {
         return (PreToolUseOutput::allow(), metrics);
     };
 
+    if is_too_large_or_minified(content) {
+        metrics.skipped_large = true;
+        return (PreToolUseOutput::allow(), metrics);
+    }
+
     let mut final_content = content.to_string();
     let mut overwritten = false;
     if path.exists()
+        && fs::metadata(path).is_ok_and(|m| m.len() <= MAX_HOOK_FILE_BYTES)
         && let Ok(existing) = fs::read_to_string(path)
     {
         let eol = detect_eol(&existing);
@@ -233,15 +273,17 @@ fn evaluate_write_file(args: &Value) -> (PreToolUseOutput, HookMetrics) {
         }
     }
 
-    if let Ok(tree) = parse_source(&final_content, lang, path_str) {
-        let errors = find_syntax_errors(&tree, &final_content);
-        if !errors.is_empty() {
-            metrics.syntax_blocked = true;
-            return (
-                PreToolUseOutput::deny(format_syntax_deny(path_str, &errors)),
-                metrics,
-            );
-        }
+    // Do not falsely reject JSONC comments in known JSONC config files (`tsconfig.json`, `plugin.json`, etc.).
+    let skip_jsonc_check = lang == Language::Json && is_jsonc_path(path_str);
+    if !skip_jsonc_check
+        && let Ok(errors) = check_syntax_errors(&final_content, lang, path_str)
+        && !errors.is_empty()
+    {
+        metrics.syntax_blocked = true;
+        return (
+            PreToolUseOutput::deny(format_syntax_deny(path_str, &errors)),
+            metrics,
+        );
     }
 
     if overwritten {
@@ -262,9 +304,20 @@ fn evaluate_edit_file(args: &Value) -> (PreToolUseOutput, HookMetrics) {
     let Some(lang) = Language::from_path(path) else {
         return (PreToolUseOutput::allow(), metrics);
     };
+
+    // Fast metadata size guard before reading file into memory.
+    if fs::metadata(path).is_ok_and(|m| m.len() > MAX_HOOK_FILE_BYTES) {
+        metrics.skipped_large = true;
+        return (PreToolUseOutput::allow(), metrics);
+    }
+
     let Ok(disk_source) = fs::read_to_string(path) else {
         return (PreToolUseOutput::allow(), metrics);
     };
+    if is_too_large_or_minified(&disk_source) {
+        metrics.skipped_large = true;
+        return (PreToolUseOutput::allow(), metrics);
+    }
     let eol = detect_eol(&disk_source);
 
     let edits_field =
@@ -337,15 +390,16 @@ fn evaluate_edit_file(args: &Value) -> (PreToolUseOutput, HookMetrics) {
         }
     }
 
+    // Lazy baseline parse: only parse `disk_source` when `simulated` actually has syntax errors.
+    // Cuts syntax-verification CPU cost by ~50% on valid edits.
     if all_matched
         && let Some(simulated) = simulate_edit_file(&disk_source, &healed_pairs)
-        && let (Ok(before_tree), Ok(after_tree)) = (
-            parse_source(&disk_source, lang, path_str),
-            parse_source(&simulated, lang, path_str),
-        )
+        && let Ok(after_errors) = check_syntax_errors(&simulated, lang, path_str)
+        && !after_errors.is_empty()
     {
-        let before_err_count = find_syntax_errors(&before_tree, &disk_source).len();
-        let after_errors = find_syntax_errors(&after_tree, &simulated);
+        let before_err_count = check_syntax_errors(&disk_source, lang, path_str)
+            .map(|e| e.len())
+            .unwrap_or(0);
         if after_errors.len() > before_err_count {
             metrics.syntax_blocked = true;
             return (
@@ -503,8 +557,9 @@ fn tokenize_with_spans(src: &str, lang: Language) -> Vec<TokenSpan> {
             continue;
         }
 
-        // Line comments: `//` (Rust, TS/JS, Go) or `#` (Python only; in Rust `#` starts `#[attr]`).
-        if b == b'/' && i + 1 < len && bytes[i + 1] == b'/' && lang != Language::Python {
+        // Line comments: `//` (C-family/TS/JS/Go/Rust/JSON) or `#` (Python and TOML only).
+        let hash_comment_lang = matches!(lang, Language::Python | Language::Toml);
+        if b == b'/' && i + 1 < len && bytes[i + 1] == b'/' && !hash_comment_lang {
             let start = i;
             i += 2;
             while i < len && bytes[i] != b'\n' && bytes[i] != b'\r' {
@@ -514,7 +569,7 @@ fn tokenize_with_spans(src: &str, lang: Language) -> Vec<TokenSpan> {
             tokens.push(TokenSpan { start, end });
             continue;
         }
-        if b == b'#' && lang == Language::Python {
+        if b == b'#' && hash_comment_lang {
             let start = i;
             i += 1;
             while i < len && bytes[i] != b'\n' && bytes[i] != b'\r' {
@@ -525,8 +580,8 @@ fn tokenize_with_spans(src: &str, lang: Language) -> Vec<TokenSpan> {
             continue;
         }
 
-        // Block comments `/* ... */` (non-Python).
-        if b == b'/' && i + 1 < len && bytes[i + 1] == b'*' && lang != Language::Python {
+        // Block comments `/* ... */` (non-Python, non-TOML).
+        if b == b'/' && i + 1 < len && bytes[i + 1] == b'*' && !hash_comment_lang {
             let start = i;
             i += 2;
             while i + 1 < len && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
@@ -537,8 +592,8 @@ fn tokenize_with_spans(src: &str, lang: Language) -> Vec<TokenSpan> {
             continue;
         }
 
-        // Python triple-quoted strings `"""..."""` or `'''...'''`.
-        if lang == Language::Python
+        // Python / TOML triple-quoted strings `"""..."""` or `'''...'''`.
+        if hash_comment_lang
             && (b == b'"' || b == b'\'')
             && i + 2 < len
             && bytes[i + 1] == b

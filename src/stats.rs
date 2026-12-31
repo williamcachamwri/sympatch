@@ -1,3 +1,4 @@
+use std::collections::BTreeSet;
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -38,6 +39,10 @@ pub struct SympatchStats {
     pub hook_healed_eol: u64,
     pub hook_healed_indent: u64,
     pub hook_healed_tokens: u64,
+    #[serde(default)]
+    pub hook_skipped_large: u64,
+    #[serde(default)]
+    pub hook_tool_names: BTreeSet<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
