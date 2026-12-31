@@ -892,3 +892,166 @@ fn python_single_line_body_expansion_and_decorator_preservation() {
             .contains("@lru_cache\ndef compute(x: int) -> int:\n    res = x * x\n    return res\n")
     );
 }
+
+#[test]
+fn rust_borrow_raw_identifier_has_zero_syntax_errors() {
+    let src = r#"pub fn parse_raw(raw: String) -> usize {
+    let r = &raw;
+    r.len()
+}
+"#;
+    let outline = index_source(src, Language::Rust, "raw_ident.rs").unwrap();
+    assert!(
+        outline.syntax_errors.is_empty(),
+        "unexpected syntax errors on &raw: {:?}",
+        outline.syntax_errors
+    );
+}
+
+#[test]
+fn token_stream_heals_multiline_to_single_line_and_mid_line_expressions() {
+    let dir = TempDir::new().unwrap();
+    let file = dir.path().join("expr.rs");
+    fs::write(
+        &file,
+        "pub fn run(a: i32, b: i32, c: i32) -> i32 {\n    let total = combine(a, b, c);\n    total\n}\n",
+    )
+    .unwrap();
+
+    let payload = serde_json::json!({
+        "toolCall": {
+            "name": "edit_file",
+            "args": {
+                "Path": file.to_str().unwrap(),
+                "Target": "combine(\n    a,\n    b,\n    c\n)",
+                "Replacement": "combine(a, b, c + 1)"
+            }
+        }
+    });
+
+    let (out, metrics) =
+        sympatch::hook::evaluate_pre_tool_use_json_with_metrics(&payload.to_string());
+    assert_eq!(out.decision, "allow");
+    assert_eq!(metrics.healed_tokens, 1);
+    let ov = out.overwrite.expect("expected mid-line token overwrite");
+    assert_eq!(ov["Target"].as_str().unwrap(), "combine(a, b, c)");
+    assert_eq!(ov["Replacement"].as_str().unwrap(), "combine(a, b, c + 1)");
+}
+
+#[test]
+fn token_stream_healed_target_with_broken_replacement_still_denied_by_syntax_guard() {
+    let dir = TempDir::new().unwrap();
+    let file = dir.path().join("guard_tok.rs");
+    fs::write(
+        &file,
+        "pub fn check(a: i32, b: i32) -> i32 {\n    let out =\n        a.saturating_add(b);\n    out\n}\n",
+    )
+    .unwrap();
+
+    let payload = serde_json::json!({
+        "toolCall": {
+            "name": "edit_file",
+            "args": {
+                "Path": file.to_str().unwrap(),
+                "Target": "let out = a.saturating_add(b);",
+                "Replacement": "let out = a.saturating_add(;"
+            }
+        }
+    });
+
+    let (out, metrics) =
+        sympatch::hook::evaluate_pre_tool_use_json_with_metrics(&payload.to_string());
+    assert_eq!(out.decision, "deny");
+    assert!(metrics.syntax_blocked);
+}
+
+#[test]
+fn token_stream_handles_rust_lifetimes_char_literals_utf8_and_short_targets() {
+    let dir = TempDir::new().unwrap();
+    let file = dir.path().join("lifetimes.rs");
+    fs::write(
+        &file,
+        "pub fn label<'a>(prefix: &'a str, ch: char) -> &'a str {\n    let _nl = '\\n';\n    let _note = \"Xin chào 🚀\";\n    let out =\n        if ch == 'x' { prefix } else { \"default\" };\n    out\n}\n",
+    )
+    .unwrap();
+
+    let ok_payload = serde_json::json!({
+        "toolCall": {
+            "name": "edit_file",
+            "args": {
+                "Path": file.to_str().unwrap(),
+                "Target": "let out = if ch == 'x' { prefix } else { \"default\" };",
+                "Replacement": "let out = if ch == 'y' { prefix } else { \"fallback\" };"
+            }
+        }
+    });
+    let (out, metrics) =
+        sympatch::hook::evaluate_pre_tool_use_json_with_metrics(&ok_payload.to_string());
+    assert_eq!(out.decision, "allow");
+    assert_eq!(metrics.healed_tokens, 1);
+    assert!(out.overwrite.is_some());
+
+    let short_payload = serde_json::json!({
+        "toolCall": {
+            "name": "edit_file",
+            "args": {
+                "Path": file.to_str().unwrap(),
+                "Target": "out ;",
+                "Replacement": "prefix"
+            }
+        }
+    });
+    let (out_short, metrics_short) =
+        sympatch::hook::evaluate_pre_tool_use_json_with_metrics(&short_payload.to_string());
+    assert_eq!(out_short.decision, "allow");
+    assert!(out_short.overwrite.is_none());
+    assert_eq!(metrics_short.healed_tokens, 0);
+}
+
+#[test]
+fn token_stream_handles_python_triple_quoted_strings_and_wrapping() {
+    let dir = TempDir::new().unwrap();
+    let file = dir.path().join("fmt.py");
+    fs::write(
+        &file,
+        "def render(a: int, b: int) -> str:\n    doc = \"\"\"keep  two  spaces\"\"\"\n    res = (\n        a + b\n    )\n    return f\"{doc}:{res}\"\n",
+    )
+    .unwrap();
+
+    let ok_payload = serde_json::json!({
+        "toolCall": {
+            "name": "edit_file",
+            "args": {
+                "Path": file.to_str().unwrap(),
+                "Target": "res = (a + b)",
+                "Replacement": "res = (a * b)"
+            }
+        }
+    });
+    let (out, metrics) =
+        sympatch::hook::evaluate_pre_tool_use_json_with_metrics(&ok_payload.to_string());
+    assert_eq!(out.decision, "allow");
+    assert_eq!(metrics.healed_tokens, 1);
+    let ov = out.overwrite.unwrap();
+    assert_eq!(
+        ov["Target"].as_str().unwrap(),
+        "    res = (\n        a + b\n    )"
+    );
+    assert_eq!(ov["Replacement"].as_str().unwrap(), "    res = (a * b)");
+
+    let bad_str = serde_json::json!({
+        "toolCall": {
+            "name": "edit_file",
+            "args": {
+                "Path": file.to_str().unwrap(),
+                "Target": "doc = \"\"\"keep two spaces\"\"\"",
+                "Replacement": "doc = \"\"\"changed\"\"\""
+            }
+        }
+    });
+    let (out2, metrics2) =
+        sympatch::hook::evaluate_pre_tool_use_json_with_metrics(&bad_str.to_string());
+    assert_eq!(out2.decision, "allow");
+    assert!(out2.overwrite.is_none());
+    assert_eq!(metrics2.healed_tokens, 0);
+}

@@ -5,8 +5,17 @@ use std::process::{Command, Stdio};
 use serde_json::{Value, json};
 use tempfile::TempDir;
 
-fn bin_path() -> &'static str {
-    env!("CARGO_BIN_EXE_sympatch")
+fn cmd_no_stats() -> Command {
+    let mut c = Command::new(env!("CARGO_BIN_EXE_sympatch"));
+    c.env("SYMPATCH_DISABLE_STATS", "1");
+    c
+}
+
+fn cmd_with_stats(stats_path: &str) -> Command {
+    let mut c = Command::new(env!("CARGO_BIN_EXE_sympatch"));
+    c.env_remove("SYMPATCH_DISABLE_STATS");
+    c.env("SYMPATCH_STATS_PATH", stats_path);
+    c
 }
 
 #[test]
@@ -26,7 +35,7 @@ fn cli_outline_read_patch_and_apply_end_to_end() {
     .unwrap();
 
     // 1. CLI outline --json
-    let out = Command::new(bin_path())
+    let out = cmd_no_stats()
         .args(["outline", file_a.to_str().unwrap(), "--json"])
         .output()
         .unwrap();
@@ -44,7 +53,7 @@ fn cli_outline_read_patch_and_apply_end_to_end() {
         .to_string();
 
     // 2. CLI read --json
-    let out = Command::new(bin_path())
+    let out = cmd_no_stats()
         .args(["read", file_a.to_str().unwrap(), "add", "--json"])
         .output()
         .unwrap();
@@ -53,7 +62,7 @@ fn cli_outline_read_patch_and_apply_end_to_end() {
     assert_eq!(read_json["symbols"][0]["symbol_hash"], add_hash);
 
     // 3. CLI patch --dry-run --json
-    let out = Command::new(bin_path())
+    let out = cmd_no_stats()
         .args([
             "patch",
             file_a.to_str().unwrap(),
@@ -112,7 +121,7 @@ fn cli_outline_read_patch_and_apply_end_to_end() {
         ]
     });
 
-    let mut child = Command::new(bin_path())
+    let mut child = cmd_no_stats()
         .args(["apply", "-", "--json"])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -145,7 +154,7 @@ fn cli_outline_read_patch_and_apply_end_to_end() {
     );
 
     // 5. CLI syntax error returns non-zero exit code + structured JSON payload on stderr
-    let out = Command::new(bin_path())
+    let out = cmd_no_stats()
         .args([
             "patch",
             file_a.to_str().unwrap(),
@@ -211,7 +220,7 @@ fn mcp_stdio_subprocess_full_protocol_and_conflict_flow() {
     .join("\n")
         + "\n";
 
-    let mut child = Command::new(bin_path())
+    let mut child = cmd_no_stats()
         .arg("mcp")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -243,7 +252,7 @@ fn mcp_stdio_subprocess_full_protocol_and_conflict_flow() {
     assert_eq!(resps.len(), 10);
     assert_eq!(resps[0]["result"]["serverInfo"]["name"], "sympatch");
     assert_eq!(resps[1]["result"], json!({}));
-    assert_eq!(resps[2]["result"]["tools"].as_array().unwrap().len(), 4);
+    assert_eq!(resps[2]["result"]["tools"].as_array().unwrap().len(), 5);
 
     // Read returned both symbols
     let read_payload: Value =
@@ -309,7 +318,7 @@ fn cross_process_concurrent_cli_agents_auto_merge_disjoint_symbols() {
     // Spawn 6 independent OS processes simultaneously, all using the SAME stale base_file_hash.
     let mut children = Vec::new();
     for (i, sym) in outline.symbols.iter().enumerate() {
-        let child = Command::new(bin_path())
+        let child = cmd_no_stats()
             .args([
                 "patch",
                 file.to_str().unwrap(),
@@ -384,7 +393,7 @@ fn cli_hook_pre_tool_use_guards_syntax_and_heals_drift() {
         }
     });
 
-    let mut child = Command::new(bin_path())
+    let mut child = cmd_no_stats()
         .args(["hook", "pre-tool-use"])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -423,7 +432,7 @@ fn cli_hook_pre_tool_use_guards_syntax_and_heals_drift() {
             }
         }
     });
-    let mut child = Command::new(bin_path())
+    let mut child = cmd_no_stats()
         .args(["hook", "pre-tool-use"])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -441,4 +450,150 @@ fn cli_hook_pre_tool_use_guards_syntax_and_heals_drift() {
     let resp: Value = serde_json::from_slice(&out.stdout).unwrap();
     assert_eq!(resp["decision"], "deny");
     assert!(resp["reason"].as_str().unwrap().contains("syntax guard"));
+}
+
+#[test]
+fn cli_and_mcp_stats_record_real_telemetry_and_reset() {
+    let dir = TempDir::new().unwrap();
+    let stats_file = dir.path().join("telemetry.json");
+    let code_file = dir.path().join("sample.rs");
+    fs::write(
+        &code_file,
+        "pub fn alpha(x: i32) -> i32 {\n    let v =\n        x + 1;\n    v\n}\n\npub fn beta(x: i32) -> i32 {\n    x + 2\n}\n",
+    )
+    .unwrap();
+
+    let stats_env = stats_file.to_str().unwrap();
+
+    // 1. CLI outline + read record real byte counters
+    let out = cmd_with_stats(stats_env)
+        .args(["outline", code_file.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+
+    let out = cmd_with_stats(stats_env)
+        .args(["read", code_file.to_str().unwrap(), "alpha"])
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+
+    // 2. Hook token-stream heal + syntax deny record real hook metrics
+    let token_heal = json!({
+        "hookEventName": "PreToolUse",
+        "toolCall": {
+            "id": "t1",
+            "name": "edit_file",
+            "args": {
+                "Path": code_file.to_str().unwrap(),
+                "Target": "let v = x + 1;",
+                "Replacement": "let v = x + 10;"
+            }
+        }
+    });
+    let mut child = cmd_with_stats(stats_env)
+        .args(["hook", "pre-tool-use"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .as_mut()
+        .unwrap()
+        .write_all(token_heal.to_string().as_bytes())
+        .unwrap();
+    let out = child.wait_with_output().unwrap();
+    assert!(out.status.success());
+    let resp: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(resp["decision"], "allow");
+    assert!(
+        resp["overwrite"]["Target"]
+            .as_str()
+            .unwrap()
+            .contains("let v =\n")
+    );
+
+    let bad_hook = json!({
+        "hookEventName": "PreToolUse",
+        "toolCall": {
+            "id": "t2",
+            "name": "edit_file",
+            "args": {
+                "Path": code_file.to_str().unwrap(),
+                "Target": "    x + 2",
+                "Replacement": "    let bad = (;"
+            }
+        }
+    });
+    let mut child = cmd_with_stats(stats_env)
+        .args(["hook", "pre-tool-use"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .as_mut()
+        .unwrap()
+        .write_all(bad_hook.to_string().as_bytes())
+        .unwrap();
+    let out = child.wait_with_output().unwrap();
+    assert!(out.status.success());
+    let resp: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(resp["decision"], "deny");
+
+    // 3. CLI stats --json reflects exact counts
+    let out = cmd_with_stats(stats_env)
+        .args(["stats", "--json"])
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    let report: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(report["stats"]["outline_calls"], 1);
+    assert_eq!(report["stats"]["read_calls"], 1);
+    assert_eq!(report["stats"]["hook_calls"], 2);
+    assert_eq!(report["stats"]["hook_healed_tokens"], 1);
+    assert_eq!(report["stats"]["hook_syntax_blocked"], 1);
+    assert_eq!(report["total_hook_heals"], 1);
+    assert_eq!(report["total_syntax_errors_blocked"], 1);
+
+    // 4. MCP sympatch_stats reads and resets cleanly
+    let msgs = [
+        json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"sympatch_stats","arguments":{}}}).to_string(),
+        json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"sympatch_stats","arguments":{"reset":true}}}).to_string(),
+    ]
+    .join("\n")
+        + "\n";
+
+    let mut child = cmd_with_stats(stats_env)
+        .arg("mcp")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .as_mut()
+        .unwrap()
+        .write_all(msgs.as_bytes())
+        .unwrap();
+    drop(child.stdin.take());
+    let out = child.wait_with_output().unwrap();
+    assert!(out.status.success());
+    let lines: Vec<Value> = String::from_utf8(out.stdout)
+        .unwrap()
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert_eq!(lines.len(), 2);
+
+    let before_reset: Value =
+        serde_json::from_str(lines[0]["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(before_reset["stats"]["hook_healed_tokens"], 1);
+
+    let after_reset: Value =
+        serde_json::from_str(lines[1]["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(after_reset["stats"]["hook_healed_tokens"], 0);
+    assert_eq!(after_reset["stats"]["outline_calls"], 0);
 }
