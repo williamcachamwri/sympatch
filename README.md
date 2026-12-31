@@ -74,6 +74,14 @@ sympatch apply - --json < patch_spec.json
 
 # Start MCP JSON-RPC 2.0 stdio server
 sympatch mcp
+
+# Run as an Antigravity PreToolUse lifecycle hook (reads JSON on stdin)
+sympatch hook pre-tool-use
+
+# View or reset measured telemetry counters
+sympatch stats
+sympatch stats --json
+sympatch stats --reset
 ```
 
 ### Example JSON patch spec (`apply` / `sympatch_batch`)
@@ -117,6 +125,15 @@ Exposed MCP tools:
 - `sympatch_read`
 - `sympatch_patch`
 - `sympatch_batch`
+- `sympatch_stats`
+
+## Antigravity `PreToolUse` hook
+
+`sympatch hook pre-tool-use` pairs with native `edit_file` / `write_file` tools so native UI diff summaries stay intact while gaining:
+
+- **Pre-write Tree-sitter syntax guard**: blocks edits introducing new `ERROR`/`MISSING` nodes before disk writes.
+- **Layered drift auto-healing via `overwrite`**: heals `\r\n`/`\n` mismatches, indentation drift, and formatter line-wrapping drift via an unambiguous token-stream matcher (preserving internal string/comment whitespace and Rust lifetimes).
+- **Local telemetry (`sympatch stats`)**: atomically records real byte savings, syntax blocks, concurrent auto-merges, and hook heals to `SYMPATCH_STATS_PATH`, `$PLUGIN_DATA/stats.json`, or `~/.sympatch/stats.json`.
 
 ## Measured performance
 
