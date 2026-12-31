@@ -11,6 +11,7 @@ use crate::merge::{
     read_symbol_from_file,
 };
 use crate::patch::PatchOp;
+use crate::stats;
 
 const PROTOCOL_VERSION: &str = "2024-11-05";
 
@@ -212,8 +213,24 @@ fn tool_definitions() -> Value {
                     "allow_syntax_errors": { "type": "boolean", "default": false }
                 }
             }
+        },
+        {
+            "name": "sympatch_stats",
+            "description": "Return measured telemetry counters (context bytes saved, syntax errors blocked, concurrent auto-merges, and PreToolUse hook heals). Optionally reset counters.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "reset": { "type": "boolean", "default": false }
+                }
+            }
         }
     ])
+}
+
+#[derive(Debug, Deserialize)]
+struct StatsArgs {
+    #[serde(default)]
+    reset: bool,
 }
 
 #[derive(Debug, Deserialize)]
@@ -270,7 +287,6 @@ fn handle_tool_call(params: &Value) -> std::result::Result<Value, JsonRpcError> 
                     data: None,
                 })?;
             outline_file(&args.path).map(|o| {
-                // Return compact outline omitting raw byte spans to keep agent token usage minimal.
                 let compact_symbols: Vec<Value> = o
                     .symbols
                     .iter()
@@ -286,7 +302,7 @@ fn handle_tool_call(params: &Value) -> std::result::Result<Value, JsonRpcError> 
                         })
                     })
                     .collect();
-                json!({
+                let payload = json!({
                     "path": o.path,
                     "language": o.language,
                     "file_hash": o.file_hash,
@@ -294,7 +310,17 @@ fn handle_tool_call(params: &Value) -> std::result::Result<Value, JsonRpcError> 
                     "total_bytes": o.total_bytes,
                     "syntax_errors": o.syntax_errors,
                     "symbols": compact_symbols,
-                })
+                });
+                let emitted = serde_json::to_string(&payload)
+                    .map(|s| s.len())
+                    .unwrap_or(0) as u64;
+                let raw_bytes = o.total_bytes as u64;
+                stats::record(|st| {
+                    st.outline_calls += 1;
+                    st.outline_raw_bytes += raw_bytes;
+                    st.outline_emitted_bytes += emitted;
+                });
+                payload
             })
         }
         "sympatch_read" => {
@@ -308,6 +334,7 @@ fn handle_tool_call(params: &Value) -> std::result::Result<Value, JsonRpcError> 
                     message: "symbols array must not be empty".into(),
                 })
             } else {
+                let raw_file_bytes = std::fs::metadata(&args.path).map(|m| m.len()).unwrap_or(0);
                 let mut reads = Vec::with_capacity(args.symbols.len());
                 let mut err_out = None;
                 for sym in &args.symbols {
@@ -321,12 +348,20 @@ fn handle_tool_call(params: &Value) -> std::result::Result<Value, JsonRpcError> 
                 }
                 match err_out {
                     Some(e) => Err(e),
-                    None => Ok(json!({
-                        "path": reads[0].path,
-                        "language": reads[0].language,
-                        "file_hash": reads[0].file_hash,
-                        "symbols": reads,
-                    })),
+                    None => {
+                        let emitted: u64 = reads.iter().map(|r| r.source.len() as u64).sum();
+                        stats::record(|st| {
+                            st.read_calls += 1;
+                            st.read_raw_file_bytes += raw_file_bytes;
+                            st.read_emitted_bytes += emitted;
+                        });
+                        Ok(json!({
+                            "path": reads[0].path,
+                            "language": reads[0].language,
+                            "file_hash": reads[0].file_hash,
+                            "symbols": reads,
+                        }))
+                    }
                 }
             }
         }
@@ -336,15 +371,34 @@ fn handle_tool_call(params: &Value) -> std::result::Result<Value, JsonRpcError> 
                 message: format!("invalid arguments for sympatch_patch: {e}"),
                 data: None,
             })?;
-            patch_file(&FilePatchRequest {
+            let res = patch_file(&FilePatchRequest {
                 path: args.path,
                 ops: args.ops,
                 base_file_hash: args.base_file_hash,
                 base_symbol_hashes: args.base_symbol_hashes,
                 dry_run: args.dry_run,
                 allow_syntax_errors: args.allow_syntax_errors,
-            })
-            .map(|r| serde_json::to_value(r).unwrap())
+            });
+            match &res {
+                Ok(r) => stats::record(|st| {
+                    st.patch_calls += 1;
+                    if r.merged_concurrently {
+                        st.patch_auto_merges += 1;
+                    }
+                }),
+                Err(SympatchError::SymbolConflict(_)) => stats::record(|st| {
+                    st.patch_calls += 1;
+                    st.patch_conflicts_blocked += 1;
+                }),
+                Err(SympatchError::SyntaxErrorIntroduced { .. }) => stats::record(|st| {
+                    st.patch_calls += 1;
+                    st.patch_syntax_blocked += 1;
+                }),
+                Err(_) => stats::record(|st| {
+                    st.patch_calls += 1;
+                }),
+            }
+            res.map(|r| serde_json::to_value(r).unwrap())
         }
         "sympatch_batch" => {
             let args: BatchPatchRequest =
@@ -353,7 +407,39 @@ fn handle_tool_call(params: &Value) -> std::result::Result<Value, JsonRpcError> 
                     message: format!("invalid arguments for sympatch_batch: {e}"),
                     data: None,
                 })?;
-            patch_batch(&args).map(|r| serde_json::to_value(r).unwrap())
+            let res = patch_batch(&args);
+            match &res {
+                Ok(r) => stats::record(|st| {
+                    st.batch_calls += 1;
+                    st.batch_files_modified += r.files_modified as u64;
+                    st.patch_auto_merges += r.files_merged_concurrently as u64;
+                }),
+                Err(SympatchError::SymbolConflict(_)) => stats::record(|st| {
+                    st.batch_calls += 1;
+                    st.patch_conflicts_blocked += 1;
+                }),
+                Err(SympatchError::SyntaxErrorIntroduced { .. }) => stats::record(|st| {
+                    st.batch_calls += 1;
+                    st.patch_syntax_blocked += 1;
+                }),
+                Err(_) => stats::record(|st| {
+                    st.batch_calls += 1;
+                }),
+            }
+            res.map(|r| serde_json::to_value(r).unwrap())
+        }
+        "sympatch_stats" => {
+            let args: StatsArgs = serde_json::from_value(arguments).map_err(|e| JsonRpcError {
+                code: -32602,
+                message: format!("invalid arguments for sympatch_stats: {e}"),
+                data: None,
+            })?;
+            let report = if args.reset {
+                stats::reset_default_stats()
+            } else {
+                stats::load_default_report()
+            };
+            report.map(|r| serde_json::to_value(r).unwrap())
         }
         unknown => {
             return Err(JsonRpcError {
@@ -425,7 +511,7 @@ mod tests {
         assert_eq!(responses[0]["result"]["serverInfo"]["name"], "sympatch");
 
         let tools = responses[1]["result"]["tools"].as_array().unwrap();
-        assert_eq!(tools.len(), 4);
+        assert_eq!(tools.len(), 5);
 
         let outline_text = responses[2]["result"]["content"][0]["text"]
             .as_str()

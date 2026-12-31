@@ -6,3 +6,4 @@ pub mod lang;
 pub mod mcp;
 pub mod merge;
 pub mod patch;
+pub mod stats;

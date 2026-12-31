@@ -15,6 +15,7 @@ use sympatch::merge::{
     read_symbol_from_file,
 };
 use sympatch::patch::{InsertPosition, PatchOp};
+use sympatch::stats;
 
 #[derive(Debug, Parser)]
 #[command(
@@ -93,6 +94,13 @@ enum Command {
         #[command(subcommand)]
         event: HookEvent,
     },
+    /// Show measured sympatch telemetry counters (context bytes saved, syntax blocks, hook heals).
+    Stats {
+        #[arg(long)]
+        reset: bool,
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -126,6 +134,7 @@ fn main() -> ExitCode {
             | Command::Read { json: true, .. }
             | Command::Patch { json: true, .. }
             | Command::Apply { json: true, .. }
+            | Command::Stats { json: true, .. }
     );
 
     match run(cli) {
@@ -151,7 +160,7 @@ fn run(cli: Cli) -> Result<()> {
             json: as_json,
         } => {
             let outline = outline_file(&path)?;
-            if as_json {
+            let emitted_bytes = if as_json {
                 let compact_symbols: Vec<_> = outline
                     .symbols
                     .iter()
@@ -167,39 +176,46 @@ fn run(cli: Cli) -> Result<()> {
                         })
                     })
                     .collect();
-                println!(
-                    "{}",
-                    serde_json::to_string_pretty(&json!({
-                        "path": outline.path,
-                        "language": outline.language,
-                        "file_hash": outline.file_hash,
-                        "total_lines": outline.total_lines,
-                        "total_bytes": outline.total_bytes,
-                        "syntax_errors": outline.syntax_errors,
-                        "symbols": compact_symbols,
-                    }))
-                    .unwrap()
-                );
+                let rendered = serde_json::to_string_pretty(&json!({
+                    "path": outline.path,
+                    "language": outline.language,
+                    "file_hash": outline.file_hash,
+                    "total_lines": outline.total_lines,
+                    "total_bytes": outline.total_bytes,
+                    "syntax_errors": outline.syntax_errors,
+                    "symbols": compact_symbols,
+                }))
+                .unwrap();
+                println!("{rendered}");
+                rendered.len() as u64
             } else {
-                println!(
-                    "{} ({}, {} lines, file_hash={})",
+                let mut buf = format!(
+                    "{} ({}, {} lines, file_hash={})\n",
                     outline.path,
                     outline.language.as_str(),
                     outline.total_lines,
                     outline.file_hash
                 );
                 for s in &outline.symbols {
-                    println!(
-                        "  {:10} {:36} L{}-L{}  [{}]  {}",
+                    buf.push_str(&format!(
+                        "  {:10} {:36} L{}-L{}  [{}]  {}\n",
                         s.kind.as_str(),
                         s.qualified_name,
                         s.start_line,
                         s.end_line,
                         s.symbol_hash,
                         s.signature
-                    );
+                    ));
                 }
-            }
+                print!("{buf}");
+                buf.len() as u64
+            };
+            let raw_bytes = outline.total_bytes as u64;
+            stats::record(|st| {
+                st.outline_calls += 1;
+                st.outline_raw_bytes += raw_bytes;
+                st.outline_emitted_bytes += emitted_bytes;
+            });
             Ok(())
         }
         Command::Read {
@@ -208,11 +224,18 @@ fn run(cli: Cli) -> Result<()> {
             no_leading,
             json: as_json,
         } => {
+            let raw_file_bytes = fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
             let include_leading = !no_leading;
             let mut results = Vec::with_capacity(symbols.len());
             for sym in &symbols {
                 results.push(read_symbol_from_file(&path, sym, include_leading)?);
             }
+            let emitted_bytes: u64 = results.iter().map(|r| r.source.len() as u64).sum();
+            stats::record(|st| {
+                st.read_calls += 1;
+                st.read_raw_file_bytes += raw_file_bytes;
+                st.read_emitted_bytes += emitted_bytes;
+            });
             if as_json {
                 println!(
                     "{}",
@@ -279,14 +302,34 @@ fn run(cli: Cli) -> Result<()> {
                 expected_symbol_hash,
             )?;
 
-            let result = patch_file(&FilePatchRequest {
+            let res = patch_file(&FilePatchRequest {
                 path,
                 ops: vec![patch_op],
                 base_file_hash,
                 base_symbol_hashes: BTreeMap::new(),
                 dry_run,
                 allow_syntax_errors,
-            })?;
+            });
+            match &res {
+                Ok(r) => stats::record(|st| {
+                    st.patch_calls += 1;
+                    if r.merged_concurrently {
+                        st.patch_auto_merges += 1;
+                    }
+                }),
+                Err(SympatchError::SymbolConflict(_)) => stats::record(|st| {
+                    st.patch_calls += 1;
+                    st.patch_conflicts_blocked += 1;
+                }),
+                Err(SympatchError::SyntaxErrorIntroduced { .. }) => stats::record(|st| {
+                    st.patch_calls += 1;
+                    st.patch_syntax_blocked += 1;
+                }),
+                Err(_) => stats::record(|st| {
+                    st.patch_calls += 1;
+                }),
+            }
+            let result = res?;
 
             if as_json {
                 println!("{}", serde_json::to_string_pretty(&result).unwrap());
@@ -339,7 +382,26 @@ fn run(cli: Cli) -> Result<()> {
                     })?;
                 batch.dry_run |= dry_run;
                 batch.allow_syntax_errors |= allow_syntax_errors;
-                let res = patch_batch(&batch)?;
+                let res = patch_batch(&batch);
+                match &res {
+                    Ok(r) => stats::record(|st| {
+                        st.batch_calls += 1;
+                        st.batch_files_modified += r.files_modified as u64;
+                        st.patch_auto_merges += r.files_merged_concurrently as u64;
+                    }),
+                    Err(SympatchError::SymbolConflict(_)) => stats::record(|st| {
+                        st.batch_calls += 1;
+                        st.patch_conflicts_blocked += 1;
+                    }),
+                    Err(SympatchError::SyntaxErrorIntroduced { .. }) => stats::record(|st| {
+                        st.batch_calls += 1;
+                        st.patch_syntax_blocked += 1;
+                    }),
+                    Err(_) => stats::record(|st| {
+                        st.batch_calls += 1;
+                    }),
+                }
+                let res = res?;
                 if as_json {
                     println!("{}", serde_json::to_string_pretty(&res).unwrap());
                 } else {
@@ -360,7 +422,27 @@ fn run(cli: Cli) -> Result<()> {
                     })?;
                 req.dry_run |= dry_run;
                 req.allow_syntax_errors |= allow_syntax_errors;
-                let res = patch_file(&req)?;
+                let res = patch_file(&req);
+                match &res {
+                    Ok(r) => stats::record(|st| {
+                        st.patch_calls += 1;
+                        if r.merged_concurrently {
+                            st.patch_auto_merges += 1;
+                        }
+                    }),
+                    Err(SympatchError::SymbolConflict(_)) => stats::record(|st| {
+                        st.patch_calls += 1;
+                        st.patch_conflicts_blocked += 1;
+                    }),
+                    Err(SympatchError::SyntaxErrorIntroduced { .. }) => stats::record(|st| {
+                        st.patch_calls += 1;
+                        st.patch_syntax_blocked += 1;
+                    }),
+                    Err(_) => stats::record(|st| {
+                        st.patch_calls += 1;
+                    }),
+                }
+                let res = res?;
                 if as_json {
                     println!("{}", serde_json::to_string_pretty(&res).unwrap());
                 } else {
@@ -391,6 +473,51 @@ fn run(cli: Cli) -> Result<()> {
                 })
             }
         },
+        Command::Stats {
+            reset,
+            json: as_json,
+        } => {
+            let report = if reset {
+                stats::reset_default_stats()?
+            } else {
+                stats::load_default_report()?
+            };
+            if as_json {
+                println!("{}", serde_json::to_string_pretty(&report).unwrap());
+            } else {
+                let s = &report.stats;
+                println!("sympatch stats ({})", report.stats_path);
+                println!(
+                    "  outline: {} calls | saved {} B ({:.1}%)",
+                    s.outline_calls, report.outline_bytes_saved, report.outline_reduction_pct
+                );
+                println!(
+                    "  read:    {} calls | saved {} B ({:.1}%)",
+                    s.read_calls, report.read_bytes_saved, report.read_reduction_pct
+                );
+                println!(
+                    "  patch:   {} calls | {} auto-merges | {} conflicts blocked | {} syntax blocked",
+                    s.patch_calls,
+                    s.patch_auto_merges,
+                    s.patch_conflicts_blocked,
+                    s.patch_syntax_blocked
+                );
+                println!(
+                    "  batch:   {} calls | {} files modified",
+                    s.batch_calls, s.batch_files_modified
+                );
+                println!(
+                    "  hook:    {} calls | {} healed (eol={}, indent={}, tokens={}) | {} syntax blocked",
+                    s.hook_calls,
+                    report.total_hook_heals,
+                    s.hook_healed_eol,
+                    s.hook_healed_indent,
+                    s.hook_healed_tokens,
+                    s.hook_syntax_blocked
+                );
+            }
+            Ok(())
+        }
     }
 }
 
