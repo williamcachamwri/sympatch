@@ -5,10 +5,10 @@ use std::thread;
 use ignore::WalkBuilder;
 use serde::{Deserialize, Serialize};
 
-use crate::error::{Result, SympatchError};
+use crate::error::{Result, SympatchError, diff_syntax_diagnostics};
 use crate::hash;
 use crate::history::{self, UndoFileSnapshot};
-use crate::hook::MAX_HOOK_FILE_BYTES;
+use crate::hook::max_file_size_bytes;
 use crate::indent::{UTF8_BOM, strip_utf8_bom};
 use crate::lang::{
     ByteSpan, Language, Symbol, check_syntax_errors, index_source, is_jsonc_path, is_yaml_template,
@@ -55,13 +55,28 @@ pub struct ReferenceHit {
     pub enclosing_symbol_hash: Option<String>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SearchCompleteness {
+    Complete,
+    Truncated,
+    PartialSkipped,
+    PartialFailed,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RefsReport {
     pub root: String,
     pub identifier: String,
+    pub resolution_mode: String,
+    pub completeness: SearchCompleteness,
     pub files_scanned: usize,
     pub files_parsed: usize,
+    pub files_skipped: usize,
+    pub files_failed: usize,
     pub total_hits: usize,
+    pub returned_hits: usize,
+    pub offset: usize,
     pub truncated: bool,
     pub hits: Vec<ReferenceHit>,
 }
@@ -125,6 +140,18 @@ pub fn find_references_with_options(
     max_results: Option<usize>,
     respect_gitignore: bool,
 ) -> Result<RefsReport> {
+    find_references_paginated(root, identifier, max_results, 0, respect_gitignore)
+}
+
+/// Paginated, parallel `.gitignore`-aware AST identifier reference search with accurate
+/// `total_hits` (never conflated with `returned_hits`) and explicit skip/fail/completeness stats.
+pub fn find_references_paginated(
+    root: &Path,
+    identifier: &str,
+    max_results: Option<usize>,
+    offset: usize,
+    respect_gitignore: bool,
+) -> Result<RefsReport> {
     let ident = identifier.trim();
     if ident.is_empty() {
         return Err(SympatchError::InvalidOperation {
@@ -139,32 +166,50 @@ pub fn find_references_with_options(
     }
 
     let limit = max_results.unwrap_or(DEFAULT_MAX_RESULTS).max(1);
+    let max_bytes = max_file_size_bytes();
     let mut files = collect_candidate_files(root, respect_gitignore);
     files.sort();
 
-    let (files_scanned, files_parsed, mut hits) = scan_files_parallel(&files, ident);
+    let scan = scan_files_parallel(&files, ident, max_bytes);
+    let mut all_hits = scan.hits;
 
     // Deterministic ordering independent of thread completion timing.
-    hits.sort_by(|a, b| {
+    all_hits.sort_by(|a, b| {
         a.path
             .cmp(&b.path)
             .then_with(|| a.line.cmp(&b.line))
             .then_with(|| a.column.cmp(&b.column))
     });
 
-    let truncated = hits.len() > limit;
-    if truncated {
-        hits.truncate(limit);
-    }
+    let total_hits = all_hits.len();
+    let page_hits: Vec<ReferenceHit> = all_hits.into_iter().skip(offset).take(limit).collect();
+    let returned_hits = page_hits.len();
+    let truncated = offset.saturating_add(returned_hits) < total_hits;
+
+    let completeness = if scan.files_failed > 0 {
+        SearchCompleteness::PartialFailed
+    } else if scan.files_skipped > 0 {
+        SearchCompleteness::PartialSkipped
+    } else if truncated || offset > 0 {
+        SearchCompleteness::Truncated
+    } else {
+        SearchCompleteness::Complete
+    };
 
     Ok(RefsReport {
         root: root.display().to_string(),
         identifier: ident.to_string(),
-        files_scanned,
-        files_parsed,
-        total_hits: hits.len(),
+        resolution_mode: "structural_ast".into(),
+        completeness,
+        files_scanned: scan.files_scanned,
+        files_parsed: scan.files_parsed,
+        files_skipped: scan.files_skipped,
+        files_failed: scan.files_failed,
+        total_hits,
+        returned_hits,
+        offset,
         truncated,
-        hits,
+        hits: page_hits,
     })
 }
 
@@ -203,7 +248,9 @@ pub fn rename_project(req: &ProjectRenameRequest) -> Result<ProjectRenameResult>
     candidate_files.sort();
 
     // Phase 0: Parallel pre-scan to identify affected files (without holding locks yet).
-    let (files_scanned, affected_paths) = find_affected_files_parallel(&candidate_files, old_ident);
+    let max_bytes = max_file_size_bytes();
+    let (files_scanned, affected_paths) =
+        find_affected_files_parallel(&candidate_files, old_ident, max_bytes);
     if affected_paths.len() > max_files {
         return Err(SympatchError::InvalidOperation {
             message: format!(
@@ -267,17 +314,18 @@ pub fn rename_project(req: &ProjectRenameRequest) -> Result<ProjectRenameResult>
                 patched.replace_range(span.start..span.end, new_ident);
             }
 
-            // Syntax verification before touching any file on disk.
+            // Differential syntax verification before touching any file on disk.
             let skip_syntax = (lang == Language::Json && is_jsonc_path(&path_label))
                 || (lang == Language::Yaml && is_yaml_template(&patched));
             if !req.allow_syntax_errors && !skip_syntax {
                 let after_errors = check_syntax_errors(&patched, lang, &path_label)?;
                 if !after_errors.is_empty() {
-                    let before_errors = check_syntax_errors(&original, lang, &path_label)?.len();
-                    if after_errors.len() > before_errors {
+                    let before_errors = check_syntax_errors(&original, lang, &path_label)?;
+                    let diag_diff = diff_syntax_diagnostics(&before_errors, &after_errors);
+                    if !diag_diff.introduced.is_empty() {
                         return Err(SympatchError::SyntaxErrorIntroduced {
                             path: path_label,
-                            errors: after_errors,
+                            errors: diag_diff.introduced,
                         });
                     }
                 }
@@ -300,28 +348,51 @@ pub fn rename_project(req: &ProjectRenameRequest) -> Result<ProjectRenameResult>
 
         let mut undo_id = None;
         if !req.dry_run && !plans.is_empty() {
-            let mut written: Vec<usize> = Vec::with_capacity(plans.len());
-            for (idx, plan) in plans.iter().enumerate() {
-                if let Err(err) = atomic_write_file(&plan.path, &plan.patched) {
-                    for &prev in written.iter().rev() {
-                        let _ = atomic_write_file(&plans[prev].path, &plans[prev].original);
-                    }
-                    return Err(err);
-                }
-                written.push(idx);
-            }
-
-            let snapshots: Vec<UndoFileSnapshot> = plans
+            let wal_snapshots: Vec<UndoFileSnapshot> = plans
                 .iter()
                 .map(|p| UndoFileSnapshot {
                     path: absolutize_path(&p.path),
                     before_hash: p.before_hash.clone(),
                     after_hash: p.after_hash.clone(),
                     before_content: p.original.clone(),
+                    after_content: Some(p.patched.clone()),
                     existed_before: true,
                 })
                 .collect();
-            undo_id = history::record_transaction(snapshots);
+            let wal_tx = history::begin_wal_transaction(wal_snapshots, None);
+
+            let mut written: Vec<usize> = Vec::with_capacity(plans.len());
+            for (idx, plan) in plans.iter().enumerate() {
+                if let Err(err) = atomic_write_file(&plan.path, &plan.patched) {
+                    let mut rolled_back = Vec::new();
+                    let mut failed_paths = Vec::new();
+                    for &prev in written.iter().rev() {
+                        match atomic_write_file(&plans[prev].path, &plans[prev].original) {
+                            Ok(()) => rolled_back.push(plans[prev].path.display().to_string()),
+                            Err(_) => failed_paths.push(plans[prev].path.display().to_string()),
+                        }
+                    }
+                    let rollback_ok = failed_paths.is_empty();
+                    let tx_label = wal_tx.clone().unwrap_or_else(|| "<no-wal>".into());
+                    if let Some(ref tx_id) = wal_tx {
+                        history::abort_wal_transaction(tx_id, rollback_ok);
+                    }
+                    if !rollback_ok {
+                        return Err(SympatchError::RollbackFailed {
+                            tx_id: tx_label,
+                            rolled_back,
+                            failed_paths,
+                            reason: format!(
+                                "rename_project failed ({err}) and rollback was partial"
+                            ),
+                        });
+                    }
+                    return Err(err);
+                }
+                written.push(idx);
+            }
+
+            undo_id = wal_tx.and_then(|tx_id| history::commit_wal_transaction(&tx_id));
         }
 
         let total_occurrences_renamed: usize = plans.iter().map(|p| p.occurrences).sum();
@@ -352,39 +423,55 @@ pub fn rename_project(req: &ProjectRenameRequest) -> Result<ProjectRenameResult>
     })
 }
 
-fn scan_files_parallel(files: &[PathBuf], ident: &str) -> (usize, usize, Vec<ReferenceHit>) {
+struct ScanAccumulator {
+    files_scanned: usize,
+    files_parsed: usize,
+    files_skipped: usize,
+    files_failed: usize,
+    hits: Vec<ReferenceHit>,
+}
+
+fn scan_files_parallel(files: &[PathBuf], ident: &str, max_bytes: u64) -> ScanAccumulator {
     let workers = thread::available_parallelism()
         .map(|n| n.get())
         .unwrap_or(1)
         .clamp(1, 8);
     if files.len() < 4 || workers == 1 {
-        return scan_chunk(files, ident);
+        return scan_chunk(files, ident, max_bytes);
     }
 
     let chunk_size = files.len().div_ceil(workers);
     thread::scope(|s| {
         let handles: Vec<_> = files
             .chunks(chunk_size)
-            .map(|chunk| s.spawn(move || scan_chunk(chunk, ident)))
+            .map(|chunk| s.spawn(move || scan_chunk(chunk, ident, max_bytes)))
             .collect();
 
-        let mut total_scanned = 0usize;
-        let mut total_parsed = 0usize;
-        let mut all_hits = Vec::new();
+        let mut acc = ScanAccumulator {
+            files_scanned: 0,
+            files_parsed: 0,
+            files_skipped: 0,
+            files_failed: 0,
+            hits: Vec::new(),
+        };
         for h in handles {
-            if let Ok((sc, pa, hits)) = h.join() {
-                total_scanned += sc;
-                total_parsed += pa;
-                all_hits.extend(hits);
+            if let Ok(part) = h.join() {
+                acc.files_scanned += part.files_scanned;
+                acc.files_parsed += part.files_parsed;
+                acc.files_skipped += part.files_skipped;
+                acc.files_failed += part.files_failed;
+                acc.hits.extend(part.hits);
             }
         }
-        (total_scanned, total_parsed, all_hits)
+        acc
     })
 }
 
-fn scan_chunk(files: &[PathBuf], ident: &str) -> (usize, usize, Vec<ReferenceHit>) {
+fn scan_chunk(files: &[PathBuf], ident: &str, max_bytes: u64) -> ScanAccumulator {
     let mut files_scanned = 0usize;
     let mut files_parsed = 0usize;
+    let mut files_skipped = 0usize;
+    let mut files_failed = 0usize;
     let mut hits = Vec::new();
 
     for file_path in files {
@@ -394,11 +481,16 @@ fn scan_chunk(files: &[PathBuf], ident: &str) -> (usize, usize, Vec<ReferenceHit
         if lang.ts_language().is_none() {
             continue;
         }
-        if fs::metadata(file_path).is_ok_and(|m| m.len() > MAX_HOOK_FILE_BYTES) {
+        if fs::metadata(file_path).is_ok_and(|m| m.len() > max_bytes) {
+            files_skipped += 1;
             continue;
         }
-        let Ok(source) = fs::read_to_string(file_path) else {
-            continue;
+        let source = match fs::read_to_string(file_path) {
+            Ok(s) => s,
+            Err(_) => {
+                files_failed += 1;
+                continue;
+            }
         };
         files_scanned += 1;
 
@@ -413,6 +505,7 @@ fn scan_chunk(files: &[PathBuf], ident: &str) -> (usize, usize, Vec<ReferenceHit
         let bom_shift = if has_bom { UTF8_BOM.len() } else { 0 };
 
         let Ok(tree) = parse_source(clean, lang, &path_label) else {
+            files_failed += 1;
             continue;
         };
         let mut outline_symbols: Option<Vec<Symbol>> = None;
@@ -470,23 +563,33 @@ fn scan_chunk(files: &[PathBuf], ident: &str) -> (usize, usize, Vec<ReferenceHit
         }
     }
 
-    (files_scanned, files_parsed, hits)
+    ScanAccumulator {
+        files_scanned,
+        files_parsed,
+        files_skipped,
+        files_failed,
+        hits,
+    }
 }
 
-fn find_affected_files_parallel(files: &[PathBuf], ident: &str) -> (usize, Vec<PathBuf>) {
+fn find_affected_files_parallel(
+    files: &[PathBuf],
+    ident: &str,
+    max_bytes: u64,
+) -> (usize, Vec<PathBuf>) {
     let workers = thread::available_parallelism()
         .map(|n| n.get())
         .unwrap_or(1)
         .clamp(1, 8);
     if files.len() < 4 || workers == 1 {
-        return find_affected_chunk(files, ident);
+        return find_affected_chunk(files, ident, max_bytes);
     }
 
     let chunk_size = files.len().div_ceil(workers);
     thread::scope(|s| {
         let handles: Vec<_> = files
             .chunks(chunk_size)
-            .map(|chunk| s.spawn(move || find_affected_chunk(chunk, ident)))
+            .map(|chunk| s.spawn(move || find_affected_chunk(chunk, ident, max_bytes)))
             .collect();
 
         let mut total_scanned = 0usize;
@@ -502,7 +605,7 @@ fn find_affected_files_parallel(files: &[PathBuf], ident: &str) -> (usize, Vec<P
     })
 }
 
-fn find_affected_chunk(files: &[PathBuf], ident: &str) -> (usize, Vec<PathBuf>) {
+fn find_affected_chunk(files: &[PathBuf], ident: &str, max_bytes: u64) -> (usize, Vec<PathBuf>) {
     let mut scanned = 0usize;
     let mut affected = Vec::new();
     for file_path in files {
@@ -512,7 +615,7 @@ fn find_affected_chunk(files: &[PathBuf], ident: &str) -> (usize, Vec<PathBuf>) 
         if lang.ts_language().is_none() {
             continue;
         }
-        if fs::metadata(file_path).is_ok_and(|m| m.len() > MAX_HOOK_FILE_BYTES) {
+        if fs::metadata(file_path).is_ok_and(|m| m.len() > max_bytes) {
             continue;
         }
         let Ok(source) = fs::read_to_string(file_path) else {

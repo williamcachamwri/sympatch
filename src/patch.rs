@@ -1,15 +1,15 @@
 use serde::{Deserialize, Serialize};
 use similar::TextDiff;
 
-use crate::error::{Result, SymbolConflictDetails, SympatchError};
+use crate::error::{Result, SymbolConflictDetails, SympatchError, diff_syntax_diagnostics};
 use crate::hash;
 use crate::indent::{
     Eol, UTF8_BOM, detect_eol, detect_indent_unit, line_indent_at, line_start_offset,
     normalize_eol, reindent_block,
 };
 use crate::lang::{
-    BodyStyle, ByteSpan, Language, Symbol, SymbolKind, check_syntax_errors, index_source,
-    parse_source, resolve_symbol,
+    BodyStyle, ByteSpan, Language, Symbol, SymbolKind, check_syntax_errors, parse_source,
+    resolve_symbol,
 };
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -32,6 +32,12 @@ pub enum PatchOp {
         expected_symbol_hash: Option<String>,
     },
     ReplaceBody {
+        symbol: String,
+        content: String,
+        #[serde(default)]
+        expected_symbol_hash: Option<String>,
+    },
+    ReplaceSignature {
         symbol: String,
         content: String,
         #[serde(default)]
@@ -73,6 +79,9 @@ pub enum PatchOp {
     EnsureImport {
         import: String,
     },
+    RemoveImport {
+        import: String,
+    },
     CreateFile {
         content: String,
     },
@@ -89,7 +98,7 @@ impl PatchOp {
     /// Returns true when the op is idempotent and commutative across concurrent file edits
     /// (does not target a specific symbol span or require an `expected_symbol_hash`).
     pub fn is_commutative(&self) -> bool {
-        matches!(self, Self::EnsureImport { .. })
+        matches!(self, Self::EnsureImport { .. } | Self::RemoveImport { .. })
     }
 
     /// Returns the symbol query used for concurrency CAS validation.
@@ -97,12 +106,13 @@ impl PatchOp {
         match self {
             Self::ReplaceSymbol { symbol, .. }
             | Self::ReplaceBody { symbol, .. }
+            | Self::ReplaceSignature { symbol, .. }
             | Self::InsertBefore { symbol, .. }
             | Self::InsertAfter { symbol, .. }
             | Self::InsertInside { symbol, .. }
             | Self::DeleteSymbol { symbol, .. } => symbol,
             Self::RenameSymbol { symbol, scope, .. } => scope.as_deref().unwrap_or(symbol),
-            Self::EnsureImport { import } => import,
+            Self::EnsureImport { import } | Self::RemoveImport { import } => import,
             Self::CreateFile { .. } | Self::ReplaceLines { .. } => "",
         }
     }
@@ -114,6 +124,10 @@ impl PatchOp {
                 ..
             }
             | Self::ReplaceBody {
+                expected_symbol_hash,
+                ..
+            }
+            | Self::ReplaceSignature {
                 expected_symbol_hash,
                 ..
             }
@@ -137,7 +151,10 @@ impl PatchOp {
                 expected_symbol_hash,
                 ..
             } => expected_symbol_hash.as_deref(),
-            Self::EnsureImport { .. } | Self::CreateFile { .. } | Self::ReplaceLines { .. } => None,
+            Self::EnsureImport { .. }
+            | Self::RemoveImport { .. }
+            | Self::CreateFile { .. }
+            | Self::ReplaceLines { .. } => None,
         }
     }
 }
@@ -224,7 +241,7 @@ pub fn read_symbol_slice(
     slice_start: Option<usize>,
     slice_end: Option<usize>,
 ) -> Result<SymbolReadResult> {
-    let outline = index_source(source, lang, path_label)?;
+    let outline = crate::cache::index_source_cached(source, lang, path_label)?;
     let sym = resolve_symbol(&outline.symbols, symbol_query)?;
     let start_byte = if include_leading {
         sym.full_span.start
@@ -257,7 +274,7 @@ pub fn read_symbol_slice(
         return Ok(SymbolReadResult {
             path: path_label.to_string(),
             language: lang,
-            file_hash: outline.file_hash,
+            file_hash: outline.file_hash.clone(),
             qualified_name: sym.qualified_name.clone(),
             kind: sym.kind,
             start_line: sym.start_line,
@@ -297,7 +314,7 @@ pub fn read_symbol_slice(
     Ok(SymbolReadResult {
         path: path_label.to_string(),
         language: lang,
-        file_hash: outline.file_hash,
+        file_hash: outline.file_hash.clone(),
         qualified_name: sym.qualified_name.clone(),
         kind: sym.kind,
         start_line: eff_start,
@@ -385,13 +402,16 @@ pub fn apply_ops_in_memory(
     let after_errors = check_syntax_errors(&current, lang, path_label)?;
     let syntax_valid = after_errors.is_empty();
 
-    // Lazy baseline parse: only parse `source` when `after_errors` is non-empty (saves 50% parse work on valid edits).
+    // Differential syntax diagnostics: only parse baseline when `after_errors` is non-empty,
+    // then compare by diagnostic identity `(kind, normalized_snippet)` so replacing Error A
+    // with Error B is caught even when total count stays unchanged, while pure line shifts pass.
     if !options.allow_syntax_errors && !after_errors.is_empty() {
-        let baseline_errors = check_syntax_errors(source, lang, path_label)?.len();
-        if after_errors.len() > baseline_errors {
+        let baseline_errors = check_syntax_errors(source, lang, path_label)?;
+        let diff = diff_syntax_diagnostics(&baseline_errors, &after_errors);
+        if !diff.introduced.is_empty() {
             return Err(SympatchError::SyntaxErrorIntroduced {
                 path: path_label.to_string(),
-                errors: after_errors,
+                errors: diff.introduced,
             });
         }
     }
@@ -436,6 +456,9 @@ fn apply_single_op(
         PatchOp::EnsureImport { import } => {
             return do_ensure_import(source, lang, import, eol);
         }
+        PatchOp::RemoveImport { import } => {
+            return do_remove_import(source, lang, import, eol);
+        }
         PatchOp::CreateFile { content } => {
             if !source.is_empty() {
                 return Err(SympatchError::InvalidOperation {
@@ -461,7 +484,7 @@ fn apply_single_op(
         }
         _ => {}
     }
-    let outline = index_source(source, lang, path_label)?;
+    let outline = crate::cache::index_source_cached(source, lang, path_label)?;
 
     match op {
         PatchOp::ReplaceSymbol {
@@ -488,6 +511,15 @@ fn apply_single_op(
             let sym = resolve_symbol(&outline.symbols, symbol)?;
             verify_expected_hash(path_label, sym, source, expected_symbol_hash.as_deref())?;
             do_replace_body(source, lang, sym, content, eol, indent_unit)
+        }
+        PatchOp::ReplaceSignature {
+            symbol,
+            content,
+            expected_symbol_hash,
+        } => {
+            let sym = resolve_symbol(&outline.symbols, symbol)?;
+            verify_expected_hash(path_label, sym, source, expected_symbol_hash.as_deref())?;
+            do_replace_signature(source, lang, sym, content, eol)
         }
         PatchOp::InsertBefore {
             symbol,
@@ -549,6 +581,7 @@ fn apply_single_op(
             expected_symbol_hash.as_deref(),
         ),
         PatchOp::EnsureImport { .. }
+        | PatchOp::RemoveImport { .. }
         | PatchOp::CreateFile { .. }
         | PatchOp::ReplaceLines { .. } => unreachable!(),
     }
@@ -1242,6 +1275,197 @@ fn is_identifier_node_kind(kind: &str) -> bool {
             | "constant"
             | "name"
     )
+}
+
+fn do_replace_signature(
+    source: &str,
+    lang: Language,
+    sym: &Symbol,
+    new_sig: &str,
+    eol: Eol,
+) -> Result<String> {
+    let body_span = sym
+        .body_span
+        .ok_or_else(|| SympatchError::InvalidOperation {
+            message: format!(
+                "symbol '{}' ({}) does not have a replaceable signature header",
+                sym.qualified_name,
+                sym.kind.as_str()
+            ),
+        })?;
+    if body_span.start <= sym.span.start {
+        return Err(SympatchError::InvalidOperation {
+            message: format!(
+                "symbol '{}' has empty signature span before its body",
+                sym.qualified_name
+            ),
+        });
+    }
+
+    let cleaned = trim_outer_blank_lines(new_sig).trim();
+    if cleaned.is_empty() {
+        return Err(SympatchError::InvalidOperation {
+            message: "replace_signature content must not be empty".into(),
+        });
+    }
+
+    let owner_indent = line_indent_at(source, sym.span.start);
+    let mut sig_end = body_span.start;
+
+    // For Python/Ruby, include the trailing `:` or newline separation right before the body.
+    match lang.body_style() {
+        BodyStyle::Braced => {
+            // Trim horizontal whitespace right before `{` so we attach ` {` cleanly.
+            while sig_end > sym.span.start && matches!(source.as_bytes()[sig_end - 1], b' ' | b'\t')
+            {
+                sig_end -= 1;
+            }
+            let sig_no_brace = cleaned.trim_end().trim_end_matches('{').trim_end();
+            let formatted = normalize_eol(&reindent_block(sig_no_brace, owner_indent), eol);
+            let stripped = formatted.strip_prefix(owner_indent).unwrap_or(&formatted);
+            let mut out = String::with_capacity(source.len() + stripped.len() + 4);
+            out.push_str(&source[..sym.span.start]);
+            out.push_str(stripped);
+            out.push_str(&source[sig_end..]);
+            Ok(out)
+        }
+        BodyStyle::PythonIndent => {
+            // Preserve the `:` + newline right before the indented suite.
+            let header_slice = &source[sym.span.start..body_span.start];
+            let colon_rel = header_slice.rfind(':').unwrap_or(header_slice.len());
+            let colon_abs = sym.span.start + colon_rel;
+            let sig_no_colon = cleaned.trim_end().trim_end_matches(':').trim_end();
+            let formatted = normalize_eol(&reindent_block(sig_no_colon, owner_indent), eol);
+            let stripped = formatted.strip_prefix(owner_indent).unwrap_or(&formatted);
+            let mut out = String::with_capacity(source.len() + stripped.len() + 4);
+            out.push_str(&source[..sym.span.start]);
+            out.push_str(stripped);
+            out.push_str(&source[colon_abs..]);
+            Ok(out)
+        }
+        BodyStyle::RubyEnd => {
+            // Header ends at the newline before the body.
+            let mut header_end = body_span.start;
+            while header_end > sym.span.start
+                && matches!(source.as_bytes()[header_end - 1], b'\n' | b'\r')
+            {
+                header_end -= 1;
+            }
+            let formatted = normalize_eol(&reindent_block(cleaned, owner_indent), eol);
+            let stripped = formatted.strip_prefix(owner_indent).unwrap_or(&formatted);
+            let mut out = String::with_capacity(source.len() + stripped.len() + 4);
+            out.push_str(&source[..sym.span.start]);
+            out.push_str(stripped);
+            out.push_str(&source[header_end..]);
+            Ok(out)
+        }
+        BodyStyle::HtmlElement | BodyStyle::Section => Err(SympatchError::InvalidOperation {
+            message: format!(
+                "replace_signature is not supported for {} files; use replace_symbol",
+                lang.as_str()
+            ),
+        }),
+    }
+}
+
+fn do_remove_import(source: &str, lang: Language, raw_import: &str, eol: Eol) -> Result<String> {
+    let trimmed = trim_outer_blank_lines(raw_import).trim();
+    if trimmed.is_empty() {
+        return Err(SympatchError::InvalidOperation {
+            message: "remove_import statement must not be empty".into(),
+        });
+    }
+    if matches!(
+        lang,
+        Language::Json
+            | Language::Toml
+            | Language::Yaml
+            | Language::Markdown
+            | Language::Html
+            | Language::Css
+    ) {
+        return Err(SympatchError::InvalidOperation {
+            message: format!("remove_import is not supported for {} files", lang.as_str()),
+        });
+    }
+
+    let bom_offset = if source.starts_with(UTF8_BOM) {
+        UTF8_BOM.len()
+    } else {
+        0
+    };
+    let lines = collect_line_spans_from(source, bom_offset);
+
+    if lang == Language::Go {
+        let spec = trimmed
+            .strip_prefix("import ")
+            .map(str::trim)
+            .unwrap_or(trimmed);
+        let spec_compact = compact_ws(spec);
+        let mut i = 0usize;
+        while i < lines.len() {
+            let (ls, le, next_start) = lines[i];
+            let t = source[ls..le].trim();
+            if t.starts_with("import (") || t == "import(" {
+                let mut j = i + 1;
+                while j < lines.len() {
+                    let (jls, jle, jnext) = lines[j];
+                    let inner = source[jls..jle].trim();
+                    if inner == ")" {
+                        break;
+                    }
+                    if compact_ws(inner) == spec_compact {
+                        let mut out = String::with_capacity(source.len());
+                        out.push_str(&source[..jls]);
+                        out.push_str(&source[jnext..]);
+                        return Ok(out);
+                    }
+                    j += 1;
+                }
+                i = j + 1;
+                continue;
+            } else if let Some(rest) = t.strip_prefix("import ")
+                && compact_ws(rest.trim()) == spec_compact
+            {
+                let mut out = String::with_capacity(source.len());
+                out.push_str(&source[..ls]);
+                out.push_str(&source[next_start..]);
+                return Ok(collapse_triple_eol(out, eol));
+            }
+            i += 1;
+        }
+        return Ok(source.to_string());
+    }
+
+    let target_compact = compact_ws(trimmed);
+    let mut i = 0usize;
+    while i < lines.len() {
+        let (ls, le, _) = lines[i];
+        let line = &source[ls..le];
+        if is_import_line_start(line, lang) {
+            let end_idx = statement_end_line_index(source, &lines, i, lang);
+            let stmt_slice = &source[lines[i].0..lines[end_idx].1];
+            if compact_ws(stmt_slice) == target_compact {
+                let mut out = String::with_capacity(source.len());
+                out.push_str(&source[..lines[i].0]);
+                out.push_str(&source[lines[end_idx].2..]);
+                return Ok(collapse_triple_eol(out, eol));
+            }
+            i = end_idx + 1;
+        } else {
+            i += 1;
+        }
+    }
+    Ok(source.to_string())
+}
+
+fn collapse_triple_eol(mut out: String, eol: Eol) -> String {
+    let triple = format!("{}{}{}", eol.as_str(), eol.as_str(), eol.as_str());
+    let double = format!("{}{}", eol.as_str(), eol.as_str());
+    while out.contains(&triple) {
+        out = out.replace(&triple, &double);
+    }
+    out
 }
 
 fn do_replace_lines(
