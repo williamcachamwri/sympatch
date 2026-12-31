@@ -5,8 +5,9 @@ use std::path::Path;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
-use crate::indent::{Eol, detect_eol, normalize_eol, reindent_block};
+use crate::indent::{Eol, detect_eol, line_start_offset, normalize_eol, reindent_block};
 use crate::lang::{Language, find_syntax_errors, parse_source};
+use crate::stats;
 
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -30,6 +31,22 @@ pub struct PreToolUseOutput {
     pub reason: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub overwrite: Option<Map<String, Value>>,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct HookMetrics {
+    pub syntax_blocked: bool,
+    pub healed_eol: u64,
+    pub healed_indent: u64,
+    pub healed_tokens: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HealKind {
+    None,
+    Eol,
+    Indent,
+    TokenStream,
 }
 
 impl PreToolUseOutput {
@@ -58,11 +75,35 @@ impl PreToolUseOutput {
     }
 }
 
-/// Read a PreToolUse JSON payload from stdin and emit a protojson-compatible decision on stdout.
+/// Read a PreToolUse JSON payload from stdin, record telemetry, and emit a protojson decision.
 pub fn run_pre_tool_use_stdio() -> io::Result<()> {
     let mut buf = String::new();
     io::stdin().read_to_string(&mut buf)?;
-    let output = evaluate_pre_tool_use_json(&buf);
+    let (output, metrics) = evaluate_pre_tool_use_json_with_metrics(&buf);
+    if metrics.syntax_blocked
+        || metrics.healed_eol > 0
+        || metrics.healed_indent > 0
+        || metrics.healed_tokens > 0
+    {
+        stats::record(|s| {
+            s.hook_calls += 1;
+            if metrics.syntax_blocked {
+                s.hook_syntax_blocked += 1;
+            }
+            s.hook_healed_eol += metrics.healed_eol;
+            s.hook_healed_indent += metrics.healed_indent;
+            s.hook_healed_tokens += metrics.healed_tokens;
+        });
+    } else if serde_json::from_str::<PreToolUseInput>(&buf)
+        .ok()
+        .and_then(|i| i.tool_call)
+        .is_some_and(|tc| is_guarded_file_tool(&tc))
+    {
+        stats::record(|s| {
+            s.hook_calls += 1;
+        });
+    }
+
     let mut stdout = io::stdout().lock();
     serde_json::to_writer(&mut stdout, &output)?;
     stdout.write_all(b"\n")?;
@@ -72,16 +113,24 @@ pub fn run_pre_tool_use_stdio() -> io::Result<()> {
 /// Parse raw PreToolUse JSON and evaluate sympatch auto-healing + Tree-sitter syntax guard.
 /// Always fails open (`allow`) on unrecognized/malformed payloads so unrelated tools never break.
 pub fn evaluate_pre_tool_use_json(raw_json: &str) -> PreToolUseOutput {
+    evaluate_pre_tool_use_json_with_metrics(raw_json).0
+}
+
+pub fn evaluate_pre_tool_use_json_with_metrics(raw_json: &str) -> (PreToolUseOutput, HookMetrics) {
     let Ok(input) = serde_json::from_str::<PreToolUseInput>(raw_json) else {
-        return PreToolUseOutput::allow();
+        return (PreToolUseOutput::allow(), HookMetrics::default());
     };
     let Some(tool_call) = input.tool_call else {
-        return PreToolUseOutput::allow();
+        return (PreToolUseOutput::allow(), HookMetrics::default());
     };
-    evaluate_tool_call(&tool_call)
+    evaluate_tool_call_with_metrics(&tool_call)
 }
 
 pub fn evaluate_tool_call(tool_call: &HookToolCall) -> PreToolUseOutput {
+    evaluate_tool_call_with_metrics(tool_call).0
+}
+
+fn is_guarded_file_tool(tool_call: &HookToolCall) -> bool {
     let name = tool_call.name.to_ascii_lowercase();
     if name.contains("run_command")
         || name.contains("read_file")
@@ -89,7 +138,24 @@ pub fn evaluate_tool_call(tool_call: &HookToolCall) -> PreToolUseOutput {
         || name.contains("mcp")
         || name.starts_with("sympatch")
     {
-        return PreToolUseOutput::allow();
+        return false;
+    }
+    extract_path(&tool_call.args)
+        .and_then(|p| Language::from_path(Path::new(p)))
+        .is_some()
+}
+
+pub fn evaluate_tool_call_with_metrics(
+    tool_call: &HookToolCall,
+) -> (PreToolUseOutput, HookMetrics) {
+    let name = tool_call.name.to_ascii_lowercase();
+    if name.contains("run_command")
+        || name.contains("read_file")
+        || name.contains("view_file")
+        || name.contains("mcp")
+        || name.starts_with("sympatch")
+    {
+        return (PreToolUseOutput::allow(), HookMetrics::default());
     }
 
     let args = &tool_call.args;
@@ -112,7 +178,7 @@ pub fn evaluate_tool_call(tool_call: &HookToolCall) -> PreToolUseOutput {
         return evaluate_write_file(args);
     }
 
-    PreToolUseOutput::allow()
+    (PreToolUseOutput::allow(), HookMetrics::default())
 }
 
 fn get_key<'a>(args: &'a Value, candidates: &[&'static str]) -> Option<(&'static str, &'a Value)> {
@@ -128,29 +194,30 @@ fn extract_path(args: &Value) -> Option<&str> {
     get_key(args, &["Path", "path", "TargetFile", "targetFile"]).and_then(|(_, v)| v.as_str())
 }
 
-fn evaluate_write_file(args: &Value) -> PreToolUseOutput {
+fn evaluate_write_file(args: &Value) -> (PreToolUseOutput, HookMetrics) {
+    let mut metrics = HookMetrics::default();
     let Some(path_str) = extract_path(args) else {
-        return PreToolUseOutput::allow();
+        return (PreToolUseOutput::allow(), metrics);
     };
     let path = Path::new(path_str);
     let Some(lang) = Language::from_path(path) else {
-        return PreToolUseOutput::allow();
+        return (PreToolUseOutput::allow(), metrics);
     };
 
     if get_key(args, &["Append", "append"])
         .and_then(|(_, v)| v.as_bool())
         .unwrap_or(false)
     {
-        return PreToolUseOutput::allow();
+        return (PreToolUseOutput::allow(), metrics);
     }
 
     let Some((content_key, content_val)) =
         get_key(args, &["Content", "content", "CodeContent", "codeContent"])
     else {
-        return PreToolUseOutput::allow();
+        return (PreToolUseOutput::allow(), metrics);
     };
     let Some(content) = content_val.as_str() else {
-        return PreToolUseOutput::allow();
+        return (PreToolUseOutput::allow(), metrics);
     };
 
     let mut final_content = content.to_string();
@@ -162,35 +229,41 @@ fn evaluate_write_file(args: &Value) -> PreToolUseOutput {
         if eol == Eol::Crlf && detect_eol(content) != Eol::Crlf && content.contains('\n') {
             final_content = normalize_eol(content, Eol::Crlf);
             overwritten = true;
+            metrics.healed_eol += 1;
         }
     }
 
     if let Ok(tree) = parse_source(&final_content, lang, path_str) {
         let errors = find_syntax_errors(&tree, &final_content);
         if !errors.is_empty() {
-            return PreToolUseOutput::deny(format_syntax_deny(path_str, &errors));
+            metrics.syntax_blocked = true;
+            return (
+                PreToolUseOutput::deny(format_syntax_deny(path_str, &errors)),
+                metrics,
+            );
         }
     }
 
     if overwritten {
         let mut map = Map::new();
         map.insert(content_key.to_string(), Value::String(final_content));
-        return PreToolUseOutput::allow_with_overwrite(map);
+        return (PreToolUseOutput::allow_with_overwrite(map), metrics);
     }
 
-    PreToolUseOutput::allow()
+    (PreToolUseOutput::allow(), metrics)
 }
 
-fn evaluate_edit_file(args: &Value) -> PreToolUseOutput {
+fn evaluate_edit_file(args: &Value) -> (PreToolUseOutput, HookMetrics) {
+    let mut metrics = HookMetrics::default();
     let Some(path_str) = extract_path(args) else {
-        return PreToolUseOutput::allow();
+        return (PreToolUseOutput::allow(), metrics);
     };
     let path = Path::new(path_str);
     let Some(lang) = Language::from_path(path) else {
-        return PreToolUseOutput::allow();
+        return (PreToolUseOutput::allow(), metrics);
     };
     let Ok(disk_source) = fs::read_to_string(path) else {
-        return PreToolUseOutput::allow();
+        return (PreToolUseOutput::allow(), metrics);
     };
     let eol = detect_eol(&disk_source);
 
@@ -207,13 +280,13 @@ fn evaluate_edit_file(args: &Value) -> PreToolUseOutput {
         let mut rk = "Replacement";
         for item in arr {
             let Some((k1, tv)) = get_key(item, &["Target", "target"]) else {
-                return PreToolUseOutput::allow();
+                return (PreToolUseOutput::allow(), metrics);
             };
             let Some((k2, rv)) = get_key(item, &["Replacement", "replacement"]) else {
-                return PreToolUseOutput::allow();
+                return (PreToolUseOutput::allow(), metrics);
             };
             let (Some(t), Some(r)) = (tv.as_str(), rv.as_str()) else {
-                return PreToolUseOutput::allow();
+                return (PreToolUseOutput::allow(), metrics);
             };
             tk = k1;
             rk = k2;
@@ -225,15 +298,15 @@ fn evaluate_edit_file(args: &Value) -> PreToolUseOutput {
         get_key(args, &["Replacement", "replacement"]),
     ) {
         let (Some(t), Some(r)) = (tv.as_str(), rv.as_str()) else {
-            return PreToolUseOutput::allow();
+            return (PreToolUseOutput::allow(), metrics);
         };
         (None, tk, rk, vec![(t.to_string(), r.to_string())])
     } else {
-        return PreToolUseOutput::allow();
+        return (PreToolUseOutput::allow(), metrics);
     };
 
     if pairs.is_empty() {
-        return PreToolUseOutput::allow();
+        return (PreToolUseOutput::allow(), metrics);
     }
 
     let mut healed_pairs: Vec<(String, String)> = Vec::with_capacity(pairs.len());
@@ -241,9 +314,21 @@ fn evaluate_edit_file(args: &Value) -> PreToolUseOutput {
     let mut all_matched = true;
 
     for (target, replacement) in &pairs {
-        if let Some((ht, hr, changed)) = heal_edit_pair(&disk_source, target, replacement, eol) {
-            if changed {
-                any_healed = true;
+        if let Some((ht, hr, kind)) = heal_edit_pair(&disk_source, target, replacement, eol, lang) {
+            match kind {
+                HealKind::None => {}
+                HealKind::Eol => {
+                    any_healed = true;
+                    metrics.healed_eol += 1;
+                }
+                HealKind::Indent => {
+                    any_healed = true;
+                    metrics.healed_indent += 1;
+                }
+                HealKind::TokenStream => {
+                    any_healed = true;
+                    metrics.healed_tokens += 1;
+                }
             }
             healed_pairs.push((ht, hr));
         } else {
@@ -262,7 +347,11 @@ fn evaluate_edit_file(args: &Value) -> PreToolUseOutput {
         let before_err_count = find_syntax_errors(&before_tree, &disk_source).len();
         let after_errors = find_syntax_errors(&after_tree, &simulated);
         if after_errors.len() > before_err_count {
-            return PreToolUseOutput::deny(format_syntax_deny(path_str, &after_errors));
+            metrics.syntax_blocked = true;
+            return (
+                PreToolUseOutput::deny(format_syntax_deny(path_str, &after_errors)),
+                metrics,
+            );
         }
     }
 
@@ -284,22 +373,24 @@ fn evaluate_edit_file(args: &Value) -> PreToolUseOutput {
             overwrite.insert(target_key.to_string(), Value::String(t));
             overwrite.insert(rep_key.to_string(), Value::String(r));
         }
-        return PreToolUseOutput::allow_with_overwrite(overwrite);
+        return (PreToolUseOutput::allow_with_overwrite(overwrite), metrics);
     }
 
-    PreToolUseOutput::allow()
+    (PreToolUseOutput::allow(), metrics)
 }
 
 /// Attempt to match `(target, replacement)` against `disk_source`:
 /// 1. Exact substring match (still normalizes replacement EOL if file is CRLF).
-/// 2. EOL-normalized match (`\r\n` vs `\n` mismatch).
-/// 3. Unambiguous indentation-drift line-window match (re-indents replacement to match disk).
+/// 2. EOL-only mismatch (`\r\n` vs `\n`).
+/// 3. Unambiguous trimmed line-window match (indentation drift healing).
+/// 4. Unambiguous token-stream match (formatter line-wrap / whitespace drift healing).
 fn heal_edit_pair(
     disk_source: &str,
     target: &str,
     replacement: &str,
     eol: Eol,
-) -> Option<(String, String, bool)> {
+    lang: Language,
+) -> Option<(String, String, HealKind)> {
     if target.is_empty() {
         return None;
     }
@@ -307,49 +398,362 @@ fn heal_edit_pair(
     // 1. Exact match
     if disk_source.contains(target) {
         let norm_rep = normalize_eol(replacement, eol);
-        let changed = norm_rep != replacement;
-        return Some((target.to_string(), norm_rep, changed));
+        let kind = if norm_rep != replacement {
+            HealKind::Eol
+        } else {
+            HealKind::None
+        };
+        return Some((target.to_string(), norm_rep, kind));
     }
 
     // 2. EOL-only mismatch
     let norm_target = normalize_eol(target, eol);
     if norm_target != target && disk_source.contains(&norm_target) {
         let norm_rep = normalize_eol(replacement, eol);
-        return Some((norm_target, norm_rep, true));
+        return Some((norm_target, norm_rep, HealKind::Eol));
     }
 
     // 3. Unambiguous trimmed-line window match (indentation drift healing)
-    let matched_slice = find_unique_indentation_drifted_slice(disk_source, target)?;
-    let first_non_empty_indent = matched_slice
+    if let Some(matched_slice) = find_unique_indentation_drifted_slice(disk_source, target) {
+        let indent = first_non_empty_line_indent(matched_slice);
+        let healed_rep =
+            format_replacement_for_slice(matched_slice, replacement, Some(indent), eol);
+        return Some((matched_slice.to_string(), healed_rep, HealKind::Indent));
+    }
+
+    // 4. Unambiguous token-stream match (line-wrapping / formatter whitespace drift)
+    let token_match = find_unique_token_stream_slice(disk_source, target, lang)?;
+    let healed_rep = format_replacement_for_slice(
+        token_match.slice,
+        replacement,
+        token_match.align_indent,
+        eol,
+    );
+    Some((
+        token_match.slice.to_string(),
+        healed_rep,
+        HealKind::TokenStream,
+    ))
+}
+
+fn first_non_empty_line_indent(slice: &str) -> &str {
+    slice
         .lines()
         .find(|l| !l.trim().is_empty())
         .map(|l| {
             let len = l.bytes().take_while(|&b| b == b' ' || b == b'\t').count();
             &l[..len]
         })
-        .unwrap_or("");
+        .unwrap_or("")
+}
 
-    let healed_rep = if replacement.is_empty() {
-        String::new()
-    } else {
-        let reindented = reindent_block(replacement, first_non_empty_indent);
-        let mut normalized = normalize_eol(&reindented, eol);
-        // Preserve trailing newline parity with the matched disk slice.
-        let slice_has_trailing_nl = matched_slice.ends_with('\n');
-        let rep_has_trailing_nl = normalized.ends_with('\n');
-        if slice_has_trailing_nl && !rep_has_trailing_nl {
-            normalized.push_str(eol.as_str());
-        } else if !slice_has_trailing_nl && rep_has_trailing_nl {
-            if let Some(s) = normalized.strip_suffix("\r\n") {
-                normalized = s.to_string();
-            } else if let Some(s) = normalized.strip_suffix('\n') {
-                normalized = s.to_string();
+fn format_replacement_for_slice(
+    matched_slice: &str,
+    replacement: &str,
+    align_indent: Option<&str>,
+    eol: Eol,
+) -> String {
+    if replacement.is_empty() {
+        return String::new();
+    }
+    let body = match align_indent {
+        Some(indent) => reindent_block(replacement, indent),
+        None => replacement.to_string(),
+    };
+    let mut normalized = normalize_eol(&body, eol);
+    let slice_has_trailing_nl = matched_slice.ends_with('\n');
+    let rep_has_trailing_nl = normalized.ends_with('\n');
+    if slice_has_trailing_nl && !rep_has_trailing_nl {
+        normalized.push_str(eol.as_str());
+    } else if !slice_has_trailing_nl && rep_has_trailing_nl {
+        if let Some(s) = normalized.strip_suffix("\r\n") {
+            normalized = s.to_string();
+        } else if let Some(s) = normalized.strip_suffix('\n') {
+            normalized = s.to_string();
+        }
+    }
+    normalized
+}
+
+#[derive(Debug, Clone, Copy)]
+struct TokenSpan {
+    start: usize,
+    end: usize,
+}
+
+struct TokenMatch<'a> {
+    slice: &'a str,
+    align_indent: Option<&'a str>,
+}
+
+/// Tokenize source code into exact byte spans while preserving whitespace significance inside
+/// string literals and comments, and skipping insignificant inter-token whitespace/newlines.
+fn tokenize_with_spans(src: &str, lang: Language) -> Vec<TokenSpan> {
+    let bytes = src.as_bytes();
+    let len = bytes.len();
+    let mut tokens = Vec::new();
+    let mut i = 0usize;
+
+    while i < len {
+        let b = bytes[i];
+
+        // Skip insignificant horizontal/vertical whitespace.
+        if matches!(b, b' ' | b'\t' | b'\r' | b'\n') {
+            i += 1;
+            continue;
+        }
+
+        // Line comments: `//` (Rust, TS/JS, Go) or `#` (Python only; in Rust `#` starts `#[attr]`).
+        if b == b'/' && i + 1 < len && bytes[i + 1] == b'/' && lang != Language::Python {
+            let start = i;
+            i += 2;
+            while i < len && bytes[i] != b'\n' && bytes[i] != b'\r' {
+                i += 1;
+            }
+            let end = trim_trailing_horiz_ws(bytes, start, i);
+            tokens.push(TokenSpan { start, end });
+            continue;
+        }
+        if b == b'#' && lang == Language::Python {
+            let start = i;
+            i += 1;
+            while i < len && bytes[i] != b'\n' && bytes[i] != b'\r' {
+                i += 1;
+            }
+            let end = trim_trailing_horiz_ws(bytes, start, i);
+            tokens.push(TokenSpan { start, end });
+            continue;
+        }
+
+        // Block comments `/* ... */` (non-Python).
+        if b == b'/' && i + 1 < len && bytes[i + 1] == b'*' && lang != Language::Python {
+            let start = i;
+            i += 2;
+            while i + 1 < len && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
+                i += 1;
+            }
+            i = if i + 1 < len { i + 2 } else { len };
+            tokens.push(TokenSpan { start, end: i });
+            continue;
+        }
+
+        // Python triple-quoted strings `"""..."""` or `'''...'''`.
+        if lang == Language::Python
+            && (b == b'"' || b == b'\'')
+            && i + 2 < len
+            && bytes[i + 1] == b
+            && bytes[i + 2] == b
+        {
+            let start = i;
+            let quote = b;
+            i += 3;
+            while i < len {
+                if bytes[i] == b'\\' && i + 1 < len {
+                    i += 2;
+                    continue;
+                }
+                if i + 2 < len
+                    && bytes[i] == quote
+                    && bytes[i + 1] == quote
+                    && bytes[i + 2] == quote
+                {
+                    i += 3;
+                    break;
+                }
+                i += 1;
+            }
+            tokens.push(TokenSpan { start, end: i });
+            continue;
+        }
+
+        // Double-quoted or backtick string literal (preserves internal whitespace verbatim).
+        if b == b'"' || b == b'`' {
+            let start = i;
+            let quote = b;
+            i += 1;
+            while i < len {
+                if bytes[i] == b'\\' && quote != b'`' && i + 1 < len {
+                    i += 2;
+                    continue;
+                }
+                if quote == b'`' && bytes[i] == b'\\' && lang != Language::Go && i + 1 < len {
+                    i += 2;
+                    continue;
+                }
+                if bytes[i] == quote {
+                    i += 1;
+                    break;
+                }
+                i += 1;
+            }
+            tokens.push(TokenSpan { start, end: i });
+            continue;
+        }
+
+        // Single-quoted literal: handle Rust lifetimes (`'a`, `'_`, `'static`) vs char/string literals.
+        if b == b'\'' {
+            if lang == Language::Rust {
+                if let Some(end) = scan_rust_char_literal(src, i) {
+                    tokens.push(TokenSpan { start: i, end });
+                    i = end;
+                    continue;
+                }
+                // Lifetime tick `'` — emit as single punctuation token.
+                tokens.push(TokenSpan {
+                    start: i,
+                    end: i + 1,
+                });
+                i += 1;
+                continue;
+            } else {
+                let start = i;
+                i += 1;
+                while i < len {
+                    if bytes[i] == b'\\' && i + 1 < len {
+                        i += 2;
+                        continue;
+                    }
+                    if bytes[i] == b'\'' {
+                        i += 1;
+                        break;
+                    }
+                    i += 1;
+                }
+                tokens.push(TokenSpan { start, end: i });
+                continue;
             }
         }
-        normalized
+
+        // UTF-8 safe identifier / keyword / number or single punctuation char.
+        let ch = src[i..].chars().next().unwrap();
+        if ch.is_alphanumeric() || ch == '_' || ch == '$' {
+            let start = i;
+            i += ch.len_utf8();
+            while i < len {
+                let next = src[i..].chars().next().unwrap();
+                if next.is_alphanumeric() || next == '_' || next == '$' {
+                    i += next.len_utf8();
+                } else {
+                    break;
+                }
+            }
+            tokens.push(TokenSpan { start, end: i });
+        } else {
+            let start = i;
+            i += ch.len_utf8();
+            tokens.push(TokenSpan { start, end: i });
+        }
+    }
+
+    tokens
+}
+
+fn trim_trailing_horiz_ws(bytes: &[u8], start: usize, mut end: usize) -> usize {
+    while end > start && (bytes[end - 1] == b' ' || bytes[end - 1] == b'\t') {
+        end -= 1;
+    }
+    end
+}
+
+/// If `src[start..]` starts with a valid Rust character literal (`'a'`, `'\n'`, `'\u{1F600}'`),
+/// return its exclusive end byte offset; otherwise `None` (indicating a lifetime like `'a`).
+fn scan_rust_char_literal(src: &str, start: usize) -> Option<usize> {
+    let rest = &src[start + 1..];
+    let mut chars = rest.char_indices();
+    let (_, first) = chars.next()?;
+    if first == '\n' || first == '\r' || first == '\'' {
+        return None;
+    }
+    if first == '\\' {
+        // Escape sequence inside char literal: scan up to 16 chars on the same line for closing `'`.
+        for (idx, c) in chars.take(16) {
+            if c == '\n' || c == '\r' {
+                return None;
+            }
+            if c == '\'' {
+                return Some(start + 1 + idx + 1);
+            }
+        }
+        None
+    } else {
+        let (idx, second) = chars.next()?;
+        if second == '\'' {
+            Some(start + 1 + idx + 1)
+        } else {
+            None
+        }
+    }
+}
+
+/// Find a unique contiguous token sequence in `disk_source` matching `target`'s token sequence.
+/// Refuses targets with fewer than 3 tokens and refuses ambiguous matches (> 1 occurrence).
+fn find_unique_token_stream_slice<'a>(
+    disk_source: &'a str,
+    target: &str,
+    lang: Language,
+) -> Option<TokenMatch<'a>> {
+    let t_tokens = tokenize_with_spans(target, lang);
+    if t_tokens.len() < 3 {
+        return None;
+    }
+    let d_tokens = tokenize_with_spans(disk_source, lang);
+    let win = t_tokens.len();
+    if win > d_tokens.len() {
+        return None;
+    }
+
+    let mut matched_span: Option<(usize, usize)> = None;
+    for start_idx in 0..=(d_tokens.len() - win) {
+        let mut all_eq = true;
+        for offset in 0..win {
+            let dt = d_tokens[start_idx + offset];
+            let tt = t_tokens[offset];
+            if disk_source[dt.start..dt.end] != target[tt.start..tt.end] {
+                all_eq = false;
+                break;
+            }
+        }
+        if all_eq {
+            if matched_span.is_some() {
+                // Ambiguous (>1 occurrence) — refuse to guess.
+                return None;
+            }
+            matched_span = Some((d_tokens[start_idx].start, d_tokens[start_idx + win - 1].end));
+        }
+    }
+
+    let (raw_start, raw_end) = matched_span?;
+    let line_start = line_start_offset(disk_source, raw_start);
+    let starts_at_line_indent = disk_source[line_start..raw_start]
+        .bytes()
+        .all(|b| b == b' ' || b == b'\t');
+
+    let (slice_start, align_indent) = if starts_at_line_indent {
+        (line_start, Some(&disk_source[line_start..raw_start]))
+    } else {
+        (raw_start, None)
     };
 
-    Some((matched_slice.to_string(), healed_rep, true))
+    let target_has_trailing_nl = target.ends_with('\n');
+    let mut slice_end = raw_end;
+    if target_has_trailing_nl && starts_at_line_indent {
+        let rest = &disk_source[slice_end..];
+        let ws_len = rest
+            .bytes()
+            .take_while(|&b| b == b' ' || b == b'\t')
+            .count();
+        let after_ws = &rest[ws_len..];
+        if after_ws.starts_with("\r\n") {
+            slice_end += ws_len + 2;
+        } else if after_ws.starts_with('\n') {
+            slice_end += ws_len + 1;
+        }
+    }
+
+    Some(TokenMatch {
+        slice: &disk_source[slice_start..slice_end],
+        align_indent,
+    })
 }
 
 /// Find a unique contiguous line slice in `disk_source` whose trimmed lines match `target`.
@@ -365,13 +769,11 @@ fn find_unique_indentation_drifted_slice<'a>(
         .split('\n')
         .collect();
 
-    // Require at least one non-empty line to avoid ambiguous blank-line matches.
     if target_lines.is_empty() || target_lines.iter().all(|l| l.trim().is_empty()) {
         return None;
     }
 
-    // Build byte-offset spans for every line in `disk_source`.
-    let mut line_spans: Vec<(usize, usize, usize)> = Vec::new(); // (start, end_without_eol, end_with_eol)
+    let mut line_spans: Vec<(usize, usize, usize)> = Vec::new();
     let bytes = disk_source.as_bytes();
     let mut start = 0usize;
     let mut i = 0usize;
@@ -408,7 +810,6 @@ fn find_unique_indentation_drifted_slice<'a>(
         }
         if all_eq {
             if found.is_some() {
-                // Ambiguous match (>1 occurrence) — refuse to guess.
                 return None;
             }
             let slice_start = line_spans[w_start].0;
@@ -447,7 +848,6 @@ fn simulate_edit_file(disk_source: &str, pairs: &[(String, String)]) -> Option<S
     }
 
     ranges.sort_by_key(|&(s, _, _)| s);
-    // Reject overlapping targets cleanly.
     for pair in ranges.windows(2) {
         if pair[0].1 > pair[1].0 {
             return None;
@@ -501,8 +901,9 @@ mod tests {
                 }
             }
         });
-        let out = evaluate_pre_tool_use_json(&input.to_string());
+        let (out, metrics) = evaluate_pre_tool_use_json_with_metrics(&input.to_string());
         assert_eq!(out.decision, "deny");
+        assert!(metrics.syntax_blocked);
         assert!(out.reason.unwrap().contains("syntax guard"));
     }
 
@@ -516,7 +917,6 @@ mod tests {
         )
         .unwrap();
 
-        // Agent passes 0-space LF target instead of 4-space CRLF!
         let input = json!({
             "toolCall": {
                 "name": "edit_file",
@@ -528,8 +928,9 @@ mod tests {
             }
         });
 
-        let out = evaluate_pre_tool_use_json(&input.to_string());
+        let (out, metrics) = evaluate_pre_tool_use_json_with_metrics(&input.to_string());
         assert_eq!(out.decision, "allow");
+        assert_eq!(metrics.healed_indent, 1);
         let ov = out.overwrite.expect("expected overwrite healing");
         assert_eq!(
             ov["Target"].as_str().unwrap(),
@@ -539,6 +940,86 @@ mod tests {
             ov["Replacement"].as_str().unwrap(),
             "    pub fn run(&self) -> i32 {\r\n        42\r\n    }"
         );
+    }
+
+    #[test]
+    fn token_stream_heals_formatter_line_wrapped_rust_block() {
+        let dir = TempDir::new().unwrap();
+        let file = dir.path().join("fmt_wrap.rs");
+        // Disk file formatted by rustfmt across multiple lines with lifetimes
+        fs::write(
+            &file,
+            "pub fn pick<'a>(a: &'a str, b: &'a str) -> &'a str {\n    let res =\n        if a.len() >= b.len() {\n            a\n        } else {\n            b\n        };\n    res\n}\n",
+        )
+        .unwrap();
+
+        // Agent passes single-line unwrapped Target!
+        let input = json!({
+            "toolCall": {
+                "name": "edit_file",
+                "args": {
+                    "Path": file.to_str().unwrap(),
+                    "Target": "let res = if a.len() >= b.len() { a } else { b };",
+                    "Replacement": "let res = if a.len() > b.len() { a } else { b };"
+                }
+            }
+        });
+
+        let (out, metrics) = evaluate_pre_tool_use_json_with_metrics(&input.to_string());
+        assert_eq!(out.decision, "allow");
+        assert_eq!(metrics.healed_tokens, 1);
+        let ov = out.overwrite.expect("expected token-stream overwrite");
+        assert_eq!(
+            ov["Target"].as_str().unwrap(),
+            "    let res =\n        if a.len() >= b.len() {\n            a\n        } else {\n            b\n        };"
+        );
+        assert_eq!(
+            ov["Replacement"].as_str().unwrap(),
+            "    let res = if a.len() > b.len() { a } else { b };"
+        );
+    }
+
+    #[test]
+    fn token_stream_preserves_string_whitespace_and_rejects_ambiguity() {
+        let dir = TempDir::new().unwrap();
+        let file = dir.path().join("strings.rs");
+        fs::write(
+            &file,
+            "pub fn f() -> (&'static str, i32, i32) {\n    let msg = \"hello  world\";\n    let a = calc(1, 2);\n    let b = calc(1, 2);\n    (msg, a, b)\n}\n",
+        )
+        .unwrap();
+
+        // 1. Different whitespace INSIDE string literal must NOT match!
+        let str_mismatch = json!({
+            "toolCall": {
+                "name": "edit_file",
+                "args": {
+                    "Path": file.to_str().unwrap(),
+                    "Target": "let msg = \"hello world\";",
+                    "Replacement": "let msg = \"changed\";"
+                }
+            }
+        });
+        let (out, metrics) = evaluate_pre_tool_use_json_with_metrics(&str_mismatch.to_string());
+        assert_eq!(out.decision, "allow");
+        assert!(out.overwrite.is_none());
+        assert_eq!(metrics.healed_tokens, 0);
+
+        // 2. Ambiguous token sequence (calc(1, 2) appears twice) must NOT guess!
+        let ambig = json!({
+            "toolCall": {
+                "name": "edit_file",
+                "args": {
+                    "Path": file.to_str().unwrap(),
+                    "Target": "calc(\n 1,\n 2\n)",
+                    "Replacement": "calc(3, 4)"
+                }
+            }
+        });
+        let (out2, metrics2) = evaluate_pre_tool_use_json_with_metrics(&ambig.to_string());
+        assert_eq!(out2.decision, "allow");
+        assert!(out2.overwrite.is_none());
+        assert_eq!(metrics2.healed_tokens, 0);
     }
 
     #[test]
@@ -572,7 +1053,6 @@ mod tests {
         )
         .unwrap();
 
-        // Broken write_file -> deny
         let bad = json!({
             "toolCall": {
                 "name": "write_file",
@@ -588,7 +1068,6 @@ mod tests {
             "deny"
         );
 
-        // Valid LF write_file over existing CRLF file -> allow + CRLF overwrite
         let good = json!({
             "toolCall": {
                 "name": "write_file",
@@ -599,8 +1078,9 @@ mod tests {
                 }
             }
         });
-        let out = evaluate_pre_tool_use_json(&good.to_string());
+        let (out, metrics) = evaluate_pre_tool_use_json_with_metrics(&good.to_string());
         assert_eq!(out.decision, "allow");
+        assert_eq!(metrics.healed_eol, 1);
         let ov = out.overwrite.expect("expected CRLF preservation");
         assert!(ov["Content"].as_str().unwrap().contains("\r\n"));
     }
