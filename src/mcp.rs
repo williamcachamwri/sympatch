@@ -256,15 +256,19 @@ fn handle_tool_call(params: &Value) -> std::result::Result<Value, JsonRpcError> 
             message: "missing tool name".into(),
             data: None,
         })?;
-    let arguments = params.get("arguments").cloned().unwrap_or_else(|| json!({}));
+    let arguments = params
+        .get("arguments")
+        .cloned()
+        .unwrap_or_else(|| json!({}));
 
     let outcome: std::result::Result<Value, SympatchError> = match name {
         "sympatch_outline" => {
-            let args: OutlineArgs = serde_json::from_value(arguments).map_err(|e| JsonRpcError {
-                code: -32602,
-                message: format!("invalid arguments for sympatch_outline: {e}"),
-                data: None,
-            })?;
+            let args: OutlineArgs =
+                serde_json::from_value(arguments).map_err(|e| JsonRpcError {
+                    code: -32602,
+                    message: format!("invalid arguments for sympatch_outline: {e}"),
+                    data: None,
+                })?;
             outline_file(&args.path).map(|o| {
                 // Return compact outline omitting raw byte spans to keep agent token usage minimal.
                 let compact_symbols: Vec<Value> = o

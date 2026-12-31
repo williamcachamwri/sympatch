@@ -48,9 +48,12 @@ impl Language {
     pub fn separator(self) -> &'static str {
         match self {
             Self::Rust => "::",
-            Self::TypeScript | Self::Tsx | Self::JavaScript | Self::Jsx | Self::Python | Self::Go => {
-                "."
-            }
+            Self::TypeScript
+            | Self::Tsx
+            | Self::JavaScript
+            | Self::Jsx
+            | Self::Python
+            | Self::Go => ".",
         }
     }
 
@@ -858,8 +861,8 @@ fn collect_python(node: Node<'_>, source: &str, scope: &mut Vec<String>, out: &m
                         SymbolKind::Method
                     };
                     let qname = make_qualified(scope, &name, ".");
-                    let full_start = leading_start_byte(outer, source, Language::Python)
-                        .min(outer.start_byte());
+                    let full_start =
+                        leading_start_byte(outer, source, Language::Python).min(outer.start_byte());
                     let body = inner.child_by_field_name("body");
                     out.push(build_symbol(
                         source, name, qname, kind, inner, full_start, body,
@@ -870,8 +873,8 @@ fn collect_python(node: Node<'_>, source: &str, scope: &mut Vec<String>, out: &m
                 if let Some(name_node) = inner.child_by_field_name("name") {
                     let name = node_text(name_node, source).to_string();
                     let qname = make_qualified(scope, &name, ".");
-                    let full_start = leading_start_byte(outer, source, Language::Python)
-                        .min(outer.start_byte());
+                    let full_start =
+                        leading_start_byte(outer, source, Language::Python).min(outer.start_byte());
                     let body = inner.child_by_field_name("body");
                     out.push(build_symbol(
                         source,
@@ -1119,7 +1122,10 @@ export class AuthService {
             .iter()
             .map(|s| s.qualified_name.as_str())
             .collect();
-        assert_eq!(qnames, vec!["sum", "User", "AuthService", "AuthService.refresh"]);
+        assert_eq!(
+            qnames,
+            vec!["sum", "User", "AuthService", "AuthService.refresh"]
+        );
 
         let sum = resolve_symbol(&outline.symbols, "sum").unwrap();
         assert_eq!(sum.kind, SymbolKind::Function);

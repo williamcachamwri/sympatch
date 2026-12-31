@@ -461,13 +461,15 @@ fn do_replace_body(
     eol: Eol,
     indent_unit: &str,
 ) -> Result<String> {
-    let body_span = sym.body_span.ok_or_else(|| SympatchError::InvalidOperation {
-        message: format!(
-            "symbol '{}' ({}) has no replaceable body block",
-            sym.qualified_name,
-            sym.kind.as_str()
-        ),
-    })?;
+    let body_span = sym
+        .body_span
+        .ok_or_else(|| SympatchError::InvalidOperation {
+            message: format!(
+                "symbol '{}' ({}) has no replaceable body block",
+                sym.qualified_name,
+                sym.kind.as_str()
+            ),
+        })?;
 
     let owner_indent = line_indent_at(source, sym.span.start);
     let inner_indent = format!("{owner_indent}{indent_unit}");
@@ -549,7 +551,10 @@ fn do_insert_before(source: &str, sym: &Symbol, content: &str, eol: Eol) -> Stri
     let indent = line_indent_at(source, sym.full_span.start);
     let cleaned = trim_outer_blank_lines(content);
     let reindented = reindent_block(cleaned, indent);
-    let sep = if matches!(sym.kind, SymbolKind::Const | SymbolKind::Static | SymbolKind::Var) {
+    let sep = if matches!(
+        sym.kind,
+        SymbolKind::Const | SymbolKind::Static | SymbolKind::Var
+    ) {
         eol.as_str().to_string()
     } else {
         format!("{}{}", eol.as_str(), eol.as_str())
@@ -568,7 +573,10 @@ fn do_insert_after(source: &str, sym: &Symbol, content: &str, eol: Eol) -> Strin
     let indent = line_indent_at(source, sym.full_span.start);
     let cleaned = trim_outer_blank_lines(content);
     let reindented = reindent_block(cleaned, indent);
-    let sep = if matches!(sym.kind, SymbolKind::Const | SymbolKind::Static | SymbolKind::Var) {
+    let sep = if matches!(
+        sym.kind,
+        SymbolKind::Const | SymbolKind::Static | SymbolKind::Var
+    ) {
         eol.as_str().to_string()
     } else {
         format!("{}{}", eol.as_str(), eol.as_str())
@@ -592,13 +600,15 @@ fn do_insert_inside(
     eol: Eol,
     indent_unit: &str,
 ) -> Result<String> {
-    let body_span = sym.body_span.ok_or_else(|| SympatchError::InvalidOperation {
-        message: format!(
-            "symbol '{}' ({}) is not a container with an insertable body",
-            sym.qualified_name,
-            sym.kind.as_str()
-        ),
-    })?;
+    let body_span = sym
+        .body_span
+        .ok_or_else(|| SympatchError::InvalidOperation {
+            message: format!(
+                "symbol '{}' ({}) is not a container with an insertable body",
+                sym.qualified_name,
+                sym.kind.as_str()
+            ),
+        })?;
 
     let owner_indent = line_indent_at(source, sym.span.start);
     let child_indent = format!("{owner_indent}{indent_unit}");
@@ -912,10 +922,9 @@ pub fn add(a: i32, b: i32) -> i32 {
         assert!(out.changed);
         assert!(out.patched_source.contains("/// Adds two numbers."));
         assert!(out.patched_source.contains("#[inline]"));
-        assert!(
-            out.patched_source
-                .contains("pub fn add(a: i32, b: i32) -> i32 {\n    let sum = a.saturating_add(b);\n    sum\n}")
-        );
+        assert!(out.patched_source.contains(
+            "pub fn add(a: i32, b: i32) -> i32 {\n    let sum = a.saturating_add(b);\n    sum\n}"
+        ));
     }
 
     #[test]
@@ -998,7 +1007,10 @@ pub fn total(amount: f64) -> f64 {
         .unwrap();
 
         assert!(out.syntax_valid);
-        assert!(out.patched_source.contains("// compute_tax calculates tax."));
+        assert!(
+            out.patched_source
+                .contains("// compute_tax calculates tax.")
+        );
         assert!(out.patched_source.contains("let label = \"compute_tax\";"));
         assert!(out.patched_source.contains("pub fn calc_vat(amount: f64)"));
         assert!(out.patched_source.contains("amount + calc_vat(amount)"));

@@ -1,0 +1,361 @@
+use std::fs;
+use std::io::Write;
+use std::process::{Command, Stdio};
+
+use serde_json::{Value, json};
+use tempfile::TempDir;
+
+fn bin_path() -> &'static str {
+    env!("CARGO_BIN_EXE_sympatch")
+}
+
+#[test]
+fn cli_outline_read_patch_and_apply_end_to_end() {
+    let dir = TempDir::new().unwrap();
+    let file_a = dir.path().join("math.rs");
+    let file_b = dir.path().join("extra.rs");
+    fs::write(
+        &file_a,
+        "pub fn add(a: i32, b: i32) -> i32 {\n    a + b\n}\n\npub fn sub(a: i32, b: i32) -> i32 {\n    a - b\n}\n",
+    )
+    .unwrap();
+    fs::write(
+        &file_b,
+        "pub fn mul(a: i32, b: i32) -> i32 {\n    a * b\n}\n",
+    )
+    .unwrap();
+
+    // 1. CLI outline --json
+    let out = Command::new(bin_path())
+        .args(["outline", file_a.to_str().unwrap(), "--json"])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let outline_json: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(outline_json["symbols"].as_array().unwrap().len(), 2);
+    let base_file_hash = outline_json["file_hash"].as_str().unwrap().to_string();
+    let add_hash = outline_json["symbols"][0]["symbol_hash"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // 2. CLI read --json
+    let out = Command::new(bin_path())
+        .args(["read", file_a.to_str().unwrap(), "add", "--json"])
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    let read_json: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(read_json["symbols"][0]["symbol_hash"], add_hash);
+
+    // 3. CLI patch --dry-run --json
+    let out = Command::new(bin_path())
+        .args([
+            "patch",
+            file_a.to_str().unwrap(),
+            "--op",
+            "replace-body",
+            "--symbol",
+            "add",
+            "--content",
+            "a.saturating_add(b)",
+            "--base-file-hash",
+            &base_file_hash,
+            "--expected-symbol-hash",
+            &add_hash,
+            "--dry-run",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    let dry_json: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(dry_json["dry_run"], true);
+    assert!(
+        dry_json["diff"]
+            .as_str()
+            .unwrap()
+            .contains("saturating_add")
+    );
+    // Unchanged on disk after dry-run
+    assert!(
+        !fs::read_to_string(&file_a)
+            .unwrap()
+            .contains("saturating_add")
+    );
+
+    // 4. CLI apply - (atomic multi-file batch via stdin)
+    let batch_spec = json!({
+        "files": [
+            {
+                "path": file_a.to_str().unwrap(),
+                "base_file_hash": base_file_hash,
+                "ops": [{
+                    "op": "replace_body",
+                    "symbol": "add",
+                    "content": "a.saturating_add(b)",
+                    "expected_symbol_hash": add_hash
+                }]
+            },
+            {
+                "path": file_b.to_str().unwrap(),
+                "ops": [{
+                    "op": "replace_body",
+                    "symbol": "mul",
+                    "content": "a.saturating_mul(b)"
+                }]
+            }
+        ]
+    });
+
+    let mut child = Command::new(bin_path())
+        .args(["apply", "-", "--json"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .as_mut()
+        .unwrap()
+        .write_all(batch_spec.to_string().as_bytes())
+        .unwrap();
+    let out = child.wait_with_output().unwrap();
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let batch_res: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(batch_res["files_modified"], 2);
+    assert!(
+        fs::read_to_string(&file_a)
+            .unwrap()
+            .contains("saturating_add")
+    );
+    assert!(
+        fs::read_to_string(&file_b)
+            .unwrap()
+            .contains("saturating_mul")
+    );
+
+    // 5. CLI syntax error returns non-zero exit code + structured JSON payload on stderr
+    let out = Command::new(bin_path())
+        .args([
+            "patch",
+            file_a.to_str().unwrap(),
+            "--op",
+            "replace-body",
+            "--symbol",
+            "sub",
+            "--content",
+            "let broken = (;",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    let err_json: Value = serde_json::from_slice(&out.stderr).unwrap();
+    assert_eq!(err_json["code"], "SYNTAX_ERROR_INTRODUCED");
+}
+
+#[test]
+fn mcp_stdio_subprocess_full_protocol_and_conflict_flow() {
+    let dir = TempDir::new().unwrap();
+    let file = dir.path().join("service.ts");
+    fs::write(
+        &file,
+        "export function login(user: string): boolean {\n  return user.length > 0;\n}\n\nexport function logout(user: string): void {\n  console.log(user);\n}\n",
+    )
+    .unwrap();
+    let p = file.to_str().unwrap().to_string();
+
+    let file_b = dir.path().join("helper.ts");
+    fs::write(
+        &file_b,
+        "export function ping(): string {\n  return \"pong\";\n}\n",
+    )
+    .unwrap();
+    let pb = file_b.to_str().unwrap().to_string();
+
+    // Pre-fetch hashes via library so we can test concurrent auto-merge + conflict in one MCP session.
+    let initial = sympatch::merge::outline_file(&file).unwrap();
+    let base_fh = initial.file_hash.clone();
+    let login_hash = initial.symbols[0].symbol_hash.clone();
+    let logout_hash = initial.symbols[1].symbol_hash.clone();
+
+    let messages = [
+        json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05"}}).to_string(),
+        json!({"jsonrpc":"2.0","method":"notifications/initialized"}).to_string(),
+        json!({"jsonrpc":"2.0","id":2,"method":"ping","params":{}}).to_string(),
+        json!({"jsonrpc":"2.0","id":3,"method":"tools/list","params":{}}).to_string(),
+        json!({"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"sympatch_read","arguments":{"path":p,"symbols":["login","logout"]}}}).to_string(),
+        // Edit 1: updates `login` cleanly
+        json!({"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"sympatch_patch","arguments":{"path":p,"base_file_hash":base_fh,"ops":[{"op":"replace_body","symbol":"login","content":"return user.trim().length > 0;","expected_symbol_hash":login_hash}]}}}).to_string(),
+        // Edit 2: uses OLD base_file_hash to edit disjoint `logout` -> MUST auto-merge!
+        json!({"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"sympatch_patch","arguments":{"path":p,"base_file_hash":base_fh,"ops":[{"op":"replace_body","symbol":"logout","content":"console.info(\"bye\", user);","expected_symbol_hash":logout_hash}]}}}).to_string(),
+        // Edit 3: uses OLD login_hash on `login` again -> MUST return isError: true + SYMBOL_CONFLICT!
+        json!({"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"sympatch_patch","arguments":{"path":p,"base_file_hash":base_fh,"ops":[{"op":"replace_body","symbol":"login","content":"return false;","expected_symbol_hash":login_hash}]}}}).to_string(),
+        // Edit 4: sympatch_batch atomic update across helper.ts
+        json!({"jsonrpc":"2.0","id":8,"method":"tools/call","params":{"name":"sympatch_batch","arguments":{"files":[{"path":pb,"ops":[{"op":"replace_body","symbol":"ping","content":"return \"ok\";"}]}]}}}).to_string(),
+        // Unknown method -> JSON-RPC -32601
+        json!({"jsonrpc":"2.0","id":9,"method":"unknown/method","params":{}}).to_string(),
+        // Malformed JSON -> JSON-RPC -32700
+        "{not valid json".to_string(),
+    ]
+    .join("\n")
+        + "\n";
+
+    let mut child = Command::new(bin_path())
+        .arg("mcp")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .as_mut()
+        .unwrap()
+        .write_all(messages.as_bytes())
+        .unwrap();
+    drop(child.stdin.take());
+
+    let out = child.wait_with_output().unwrap();
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    let stdout_str = String::from_utf8(out.stdout).unwrap();
+    let resps: Vec<Value> = stdout_str
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+
+    // 11 lines sent - 1 notification = 10 JSON-RPC responses
+    assert_eq!(resps.len(), 10);
+    assert_eq!(resps[0]["result"]["serverInfo"]["name"], "sympatch");
+    assert_eq!(resps[1]["result"], json!({}));
+    assert_eq!(resps[2]["result"]["tools"].as_array().unwrap().len(), 4);
+
+    // Read returned both symbols
+    let read_payload: Value =
+        serde_json::from_str(resps[3]["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(read_payload["symbols"].as_array().unwrap().len(), 2);
+
+    // Edit 1 succeeded without concurrent merge
+    let p1: Value =
+        serde_json::from_str(resps[4]["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(resps[4]["result"]["isError"], false);
+    assert_eq!(p1["merged_concurrently"], false);
+
+    // Edit 2 auto-merged concurrently!
+    let p2: Value =
+        serde_json::from_str(resps[5]["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(resps[5]["result"]["isError"], false);
+    assert_eq!(p2["merged_concurrently"], true);
+
+    // Edit 3 rejected as SYMBOL_CONFLICT!
+    assert_eq!(resps[6]["result"]["isError"], true);
+    let p3: Value =
+        serde_json::from_str(resps[6]["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(p3["code"], "SYMBOL_CONFLICT");
+
+    // Edit 4 sympatch_batch succeeded!
+    assert_eq!(resps[7]["result"]["isError"], false);
+    let p4: Value =
+        serde_json::from_str(resps[7]["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(p4["files_modified"], 1);
+    assert!(
+        fs::read_to_string(&file_b)
+            .unwrap()
+            .contains("return \"ok\";")
+    );
+
+    // Unknown method -32601
+    assert_eq!(resps[8]["error"]["code"], -32601);
+    // Malformed JSON -32700
+    assert_eq!(resps[9]["error"]["code"], -32700);
+
+    // Verify final disk state contains both Edit 1 and Edit 2, and NOT Edit 3
+    let final_disk = fs::read_to_string(&file).unwrap();
+    assert!(final_disk.contains("user.trim().length > 0"));
+    assert!(final_disk.contains("console.info(\"bye\", user)"));
+    assert!(!final_disk.contains("return false;"));
+}
+
+#[test]
+fn cross_process_concurrent_cli_agents_auto_merge_disjoint_symbols() {
+    let dir = TempDir::new().unwrap();
+    let file = dir.path().join("swarm.rs");
+    let mut initial = String::new();
+    for i in 0..6 {
+        initial.push_str(&format!(
+            "pub fn worker_{i}(v: i32) -> i32 {{\n    v + {i}\n}}\n\n"
+        ));
+    }
+    fs::write(&file, &initial).unwrap();
+
+    let outline = sympatch::merge::outline_file(&file).unwrap();
+    let base_fh = outline.file_hash.clone();
+
+    // Spawn 6 independent OS processes simultaneously, all using the SAME stale base_file_hash.
+    let mut children = Vec::new();
+    for (i, sym) in outline.symbols.iter().enumerate() {
+        let child = Command::new(bin_path())
+            .args([
+                "patch",
+                file.to_str().unwrap(),
+                "--op",
+                "replace-body",
+                "--symbol",
+                &sym.qualified_name,
+                "--content",
+                &format!("v * 100 + {i}"),
+                "--base-file-hash",
+                &base_fh,
+                "--expected-symbol-hash",
+                &sym.symbol_hash,
+                "--json",
+            ])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        children.push((i, child));
+    }
+
+    let mut merged = 0usize;
+    for (i, child) in children {
+        let out = child.wait_with_output().unwrap();
+        assert!(
+            out.status.success(),
+            "worker process {i} failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let res: Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(res["syntax_valid"], true);
+        if res["merged_concurrently"] == true {
+            merged += 1;
+        }
+    }
+    // 5 of 6 independent OS processes observed file drift and auto-merged cleanly via OS File::lock!
+    assert_eq!(merged, 5);
+
+    let final_outline = sympatch::merge::outline_file(&file).unwrap();
+    assert!(final_outline.syntax_errors.is_empty());
+    let final_src = fs::read_to_string(&file).unwrap();
+    for i in 0..6 {
+        assert!(
+            final_src.contains(&format!("v * 100 + {i}")),
+            "missing cross-process edit from worker {i}"
+        );
+    }
+}

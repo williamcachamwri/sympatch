@@ -142,9 +142,8 @@ pub fn reindent_block(block: &str, target_indent: &str) -> String {
         return String::new();
     }
 
-    let leading_ws = |s: &str| -> usize {
-        s.bytes().take_while(|&b| b == b' ' || b == b'\t').count()
-    };
+    let leading_ws =
+        |s: &str| -> usize { s.bytes().take_while(|&b| b == b' ' || b == b'\t').count() };
 
     let first_ws = leading_ws(non_empty[0].1);
     let rest_min_ws = non_empty[1..]
@@ -160,7 +159,12 @@ pub fn reindent_block(block: &str, target_indent: &str) -> String {
         && non_empty.len() > 1
         && rest_min_ws > 0
         && leading_ws(non_empty.last().unwrap().1) == rest_min_ws
-        && non_empty.last().unwrap().1.trim().starts_with(['}', ']', ')']);
+        && non_empty
+            .last()
+            .unwrap()
+            .1
+            .trim()
+            .starts_with(['}', ']', ')']);
 
     let common_indent = if hanging_first_line {
         0
@@ -238,6 +242,9 @@ mod tests {
     fn preserves_blank_lines_without_trailing_spaces() {
         let input = "fn foo() {\n    let x = 1;\n\n    x\n}";
         let out = reindent_block(input, "    ");
-        assert_eq!(out, "    fn foo() {\n        let x = 1;\n\n        x\n    }");
+        assert_eq!(
+            out,
+            "    fn foo() {\n        let x = 1;\n\n        x\n    }"
+        );
     }
 }

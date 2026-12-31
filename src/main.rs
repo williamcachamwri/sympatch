@@ -134,7 +134,10 @@ fn main() -> ExitCode {
 
 fn run(cli: Cli) -> Result<()> {
     match cli.command {
-        Command::Outline { path, json: as_json } => {
+        Command::Outline {
+            path,
+            json: as_json,
+        } => {
             let outline = outline_file(&path)?;
             if as_json {
                 let compact_symbols: Vec<_> = outline

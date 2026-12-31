@@ -589,7 +589,11 @@ mod tests {
     fn concurrent_same_symbol_conflict_rejects_second_writer() {
         let dir = TempDir::new().unwrap();
         let file_path = dir.path().join("shared.rs");
-        fs::write(&file_path, "pub fn compute(x: i32) -> i32 {\n    x + 1\n}\n").unwrap();
+        fs::write(
+            &file_path,
+            "pub fn compute(x: i32) -> i32 {\n    x + 1\n}\n",
+        )
+        .unwrap();
 
         let snap = read_symbol_from_file(&file_path, "compute", true).unwrap();
 
