@@ -9,12 +9,12 @@ use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
+use crate::cache;
 use crate::error::{Result, SymbolConflictDetails, SympatchError};
 use crate::hash;
 use crate::history::{self, UndoFileSnapshot};
 use crate::lang::{
-    Language, Outline, Symbol, SymbolKind, index_source, is_jsonc_path, is_yaml_template,
-    resolve_symbol,
+    Language, Outline, Symbol, SymbolKind, is_jsonc_path, is_yaml_template, resolve_symbol,
 };
 use crate::patch::{
     LineSliceResult, PatchOp, PatchOptions, PatchOutcome, SymbolReadResult, apply_ops_in_memory,
@@ -228,11 +228,13 @@ pub fn filter_outline_symbols<'a>(outline: &'a Outline, filter: &OutlineFilter) 
         .collect()
 }
 
-/// Produce a compact structural symbol outline for a file on disk.
+/// Produce a compact structural symbol outline for a file on disk using the bounded
+/// content-addressed cache (keyed by BLAKE3 file bytes so external edits never return stale ASTs).
 pub fn outline_file(path: &Path) -> Result<Outline> {
     let lang = detect_language(path)?;
     let source = read_text_file(path)?;
-    index_source(&source, lang, &path.display().to_string())
+    let arc = cache::index_source_cached(&source, lang, &path.display().to_string())?;
+    Ok((*arc).clone())
 }
 
 /// Read one target symbol from a file on disk with its hashes and line range.
@@ -302,6 +304,8 @@ pub struct FilePatchRequest {
     pub dry_run: bool,
     #[serde(default)]
     pub allow_syntax_errors: bool,
+    #[serde(default)]
+    pub idempotency_key: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -316,6 +320,8 @@ pub struct FilePatchResult {
     pub created: bool,
     pub dry_run: bool,
     pub merged_concurrently: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub replayed_idempotent: bool,
     pub syntax_valid: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub undo_id: Option<String>,
@@ -329,6 +335,8 @@ pub struct BatchPatchRequest {
     pub dry_run: bool,
     #[serde(default)]
     pub allow_syntax_errors: bool,
+    #[serde(default)]
+    pub idempotency_key: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -336,6 +344,8 @@ pub struct BatchPatchResult {
     pub dry_run: bool,
     pub files_modified: usize,
     pub files_merged_concurrently: usize,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub replayed_idempotent: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub undo_id: Option<String>,
     pub results: Vec<FilePatchResult>,
@@ -351,37 +361,70 @@ struct PlannedFileWrite {
 }
 
 /// Apply a structural patch to a single file with OS locking, symbol-level CAS auto-merge,
-/// Tree-sitter syntax verification, and atomic file replacement.
+/// differential Tree-sitter syntax verification, WAL journaling, and atomic file replacement.
 pub fn patch_file(req: &FilePatchRequest) -> Result<FilePatchResult> {
+    if !req.dry_run
+        && let Some(ref key) = req.idempotency_key
+        && let Some(mut cached) = history::lookup_idempotency::<FilePatchResult>(key)
+    {
+        cached.replayed_idempotent = true;
+        return Ok(cached);
+    }
+
     let paths = vec![req.path.clone()];
     with_path_locks(&paths, || {
         let planned = plan_file_patch(req, req.dry_run, req.allow_syntax_errors)?;
         let mut undo_id = None;
         let needs_write = planned.outcome.changed || !planned.existed_before;
         if !planned.dry_run && needs_write {
-            atomic_write_file(&planned.path, &planned.outcome.patched_source)?;
-            undo_id = history::record_transaction(vec![UndoFileSnapshot {
-                path: absolutize_path(&planned.path),
-                before_hash: planned.outcome.before_file_hash.clone(),
-                after_hash: planned.outcome.after_file_hash.clone(),
-                before_content: planned.original_source.clone(),
-                existed_before: planned.existed_before,
-            }]);
+            let wal_tx = history::begin_wal_transaction(
+                vec![UndoFileSnapshot {
+                    path: absolutize_path(&planned.path),
+                    before_hash: planned.outcome.before_file_hash.clone(),
+                    after_hash: planned.outcome.after_file_hash.clone(),
+                    before_content: planned.original_source.clone(),
+                    after_content: Some(planned.outcome.patched_source.clone()),
+                    existed_before: planned.existed_before,
+                }],
+                req.idempotency_key.clone(),
+            );
+            if let Err(err) = atomic_write_file(&planned.path, &planned.outcome.patched_source) {
+                if let Some(ref tx_id) = wal_tx {
+                    history::abort_wal_transaction(tx_id, true);
+                }
+                return Err(err);
+            }
+            undo_id = wal_tx.and_then(|tx_id| history::commit_wal_transaction(&tx_id));
         }
-        Ok(to_file_result(planned, undo_id))
+        let result = to_file_result(planned, undo_id);
+        if !req.dry_run
+            && let Some(ref key) = req.idempotency_key
+        {
+            history::store_idempotency(key, &result);
+        }
+        Ok(result)
     })
 }
 
 /// Atomically apply structural patches across multiple files.
 ///
 /// Locks all files in deterministic canonical path order (deadlock-free), validates every
-/// merge check and Tree-sitter syntax tree in memory before touching disk, and rolls back
-/// all written (or newly created) files if any I/O failure occurs during commit.
+/// merge check and Tree-sitter syntax tree in memory before touching disk, writes a durable
+/// `Prepared` WAL entry before modifying target files, and rolls back all written (or newly
+/// created) files with explicit `RollbackFailed` reporting if any I/O failure occurs mid-commit.
 pub fn patch_batch(req: &BatchPatchRequest) -> Result<BatchPatchResult> {
     if req.files.is_empty() {
         return Err(SympatchError::InvalidOperation {
             message: "batch patch must contain at least one file".into(),
         });
+    }
+
+    if !req.dry_run
+        && let Some(ref key) = req.idempotency_key
+        && let Some(mut cached) = history::lookup_idempotency::<BatchPatchResult>(key)
+    {
+        cached.replayed_idempotent = true;
+        return Ok(cached);
     }
 
     // Reject duplicate target files within the same batch so semantics are unambiguous.
@@ -413,20 +456,56 @@ pub fn patch_batch(req: &BatchPatchRequest) -> Result<BatchPatchResult> {
             )?);
         }
 
-        // Phase 2: Commit atomically with rollback on mid-batch I/O error.
+        // Write durable `Prepared` WAL BEFORE modifying any target file.
+        let wal_snapshots: Vec<UndoFileSnapshot> = plans
+            .iter()
+            .filter(|p| !p.dry_run && (p.outcome.changed || !p.existed_before))
+            .map(|p| UndoFileSnapshot {
+                path: absolutize_path(&p.path),
+                before_hash: p.outcome.before_file_hash.clone(),
+                after_hash: p.outcome.after_file_hash.clone(),
+                before_content: p.original_source.clone(),
+                after_content: Some(p.outcome.patched_source.clone()),
+                existed_before: p.existed_before,
+            })
+            .collect();
+        let wal_tx = history::begin_wal_transaction(wal_snapshots, req.idempotency_key.clone());
+
+        // Phase 2: Commit with explicit rollback error reporting (never silently swallow rollback failures).
         let mut written_indices: Vec<usize> = Vec::new();
         for (idx, plan) in plans.iter().enumerate() {
             let needs_write = plan.outcome.changed || !plan.existed_before;
             if !plan.dry_run && needs_write {
                 if let Err(err) = atomic_write_file(&plan.path, &plan.outcome.patched_source) {
-                    // Roll back every previously written or newly created file.
+                    let mut rolled_back = Vec::new();
+                    let mut failed_paths = Vec::new();
                     for &prev_idx in written_indices.iter().rev() {
                         let prev = &plans[prev_idx];
-                        if prev.existed_before {
-                            let _ = atomic_write_file(&prev.path, &prev.original_source);
+                        let rb_res = if prev.existed_before {
+                            atomic_write_file(&prev.path, &prev.original_source)
                         } else {
-                            let _ = fs::remove_file(&prev.path);
+                            fs::remove_file(&prev.path).map_err(|source| SympatchError::Io {
+                                path: prev.path.display().to_string(),
+                                source,
+                            })
+                        };
+                        match rb_res {
+                            Ok(()) => rolled_back.push(prev.path.display().to_string()),
+                            Err(_) => failed_paths.push(prev.path.display().to_string()),
                         }
+                    }
+                    let rollback_ok = failed_paths.is_empty();
+                    let tx_label = wal_tx.clone().unwrap_or_else(|| "<no-wal>".into());
+                    if let Some(ref tx_id) = wal_tx {
+                        history::abort_wal_transaction(tx_id, rollback_ok);
+                    }
+                    if !rollback_ok {
+                        return Err(SympatchError::RollbackFailed {
+                            tx_id: tx_label,
+                            rolled_back,
+                            failed_paths,
+                            reason: format!("batch commit failed ({err}) and rollback was partial"),
+                        });
                     }
                     return Err(err);
                 }
@@ -434,18 +513,7 @@ pub fn patch_batch(req: &BatchPatchRequest) -> Result<BatchPatchResult> {
             }
         }
 
-        let mut undo_snapshots = Vec::with_capacity(written_indices.len());
-        for &idx in &written_indices {
-            let plan = &plans[idx];
-            undo_snapshots.push(UndoFileSnapshot {
-                path: absolutize_path(&plan.path),
-                before_hash: plan.outcome.before_file_hash.clone(),
-                after_hash: plan.outcome.after_file_hash.clone(),
-                before_content: plan.original_source.clone(),
-                existed_before: plan.existed_before,
-            });
-        }
-        let undo_id = history::record_transaction(undo_snapshots);
+        let undo_id = wal_tx.and_then(|tx_id| history::commit_wal_transaction(&tx_id));
 
         let mut files_modified = 0usize;
         let mut files_merged_concurrently = 0usize;
@@ -460,13 +528,20 @@ pub fn patch_batch(req: &BatchPatchRequest) -> Result<BatchPatchResult> {
             results.push(to_file_result(plan, None));
         }
 
-        Ok(BatchPatchResult {
+        let batch_res = BatchPatchResult {
             dry_run: req.dry_run,
             files_modified,
             files_merged_concurrently,
+            replayed_idempotent: false,
             undo_id,
             results,
-        })
+        };
+        if !req.dry_run
+            && let Some(ref key) = req.idempotency_key
+        {
+            history::store_idempotency(key, &batch_res);
+        }
+        Ok(batch_res)
     })
 }
 
@@ -481,6 +556,7 @@ fn to_file_result(plan: PlannedFileWrite, undo_id: Option<String>) -> FilePatchR
         created: !plan.existed_before,
         dry_run: plan.dry_run,
         merged_concurrently: plan.merged_concurrently,
+        replayed_idempotent: false,
         syntax_valid: plan.outcome.syntax_valid,
         undo_id,
         diff: plan.outcome.diff,
@@ -551,8 +627,8 @@ fn plan_file_patch(
         .as_deref()
         .is_some_and(|base| base != disk_file_hash);
 
-    // Index current disk state once to validate CAS hashes against initial disk snapshot.
-    let disk_outline = index_source(&disk_source, lang, &path_label)?;
+    // Index current disk state via content-addressed cache to validate CAS hashes.
+    let disk_outline = cache::index_source_cached(&disk_source, lang, &path_label)?;
 
     // Check CAS preconditions for every op BEFORE applying sequential ops.
     let mut validated_symbols: HashSet<String> = HashSet::new();
@@ -680,6 +756,13 @@ fn clear_op_hash(op: &PatchOp) -> PatchOp {
             content,
             expected_symbol_hash: None,
         },
+        PatchOp::ReplaceSignature {
+            symbol, content, ..
+        } => PatchOp::ReplaceSignature {
+            symbol,
+            content,
+            expected_symbol_hash: None,
+        },
         PatchOp::InsertBefore {
             symbol, content, ..
         } => PatchOp::InsertBefore {
@@ -721,6 +804,7 @@ fn clear_op_hash(op: &PatchOp) -> PatchOp {
             expected_symbol_hash: None,
         },
         PatchOp::EnsureImport { import } => PatchOp::EnsureImport { import },
+        PatchOp::RemoveImport { import } => PatchOp::RemoveImport { import },
         PatchOp::CreateFile { content } => PatchOp::CreateFile { content },
         PatchOp::ReplaceLines {
             start_line,
@@ -782,6 +866,7 @@ mod tests {
                     base_symbol_hashes: BTreeMap::new(),
                     dry_run: false,
                     allow_syntax_errors: false,
+                    idempotency_key: None,
                 })
             }));
         }
@@ -835,6 +920,7 @@ mod tests {
             base_symbol_hashes: BTreeMap::new(),
             dry_run: false,
             allow_syntax_errors: false,
+            idempotency_key: None,
         })
         .unwrap();
         assert!(!res_a.merged_concurrently);
@@ -851,6 +937,7 @@ mod tests {
             base_symbol_hashes: BTreeMap::new(),
             dry_run: false,
             allow_syntax_errors: false,
+            idempotency_key: None,
         })
         .unwrap_err();
 
@@ -891,6 +978,7 @@ mod tests {
                     base_symbol_hashes: BTreeMap::new(),
                     dry_run: false,
                     allow_syntax_errors: false,
+                    idempotency_key: None,
                 },
                 FilePatchRequest {
                     path: file_b.clone(),
@@ -903,10 +991,12 @@ mod tests {
                     base_symbol_hashes: BTreeMap::new(),
                     dry_run: false,
                     allow_syntax_errors: false,
+                    idempotency_key: None,
                 },
             ],
             dry_run: false,
             allow_syntax_errors: false,
+            idempotency_key: None,
         })
         .unwrap_err();
 

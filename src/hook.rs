@@ -5,6 +5,7 @@ use std::path::Path;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
+use crate::error::diff_syntax_diagnostics;
 use crate::hash;
 use crate::history::{self, UndoFileSnapshot};
 use crate::indent::{
@@ -13,10 +14,45 @@ use crate::indent::{
 use crate::lang::{Language, check_syntax_errors, is_jsonc_path, is_yaml_template};
 use crate::stats;
 
-/// Skip hook AST parsing on very large generated files (> 512 KiB).
+/// Default size budget for hook AST parsing (512 KiB). Configurable via `SYMPATCH_MAX_FILE_BYTES`.
 pub const MAX_HOOK_FILE_BYTES: u64 = 512 * 1024;
 /// Skip hook AST parsing on minified bundles (any single line > 8 KiB).
 pub const MAX_SINGLE_LINE_BYTES: usize = 8 * 1024;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum HookPolicy {
+    /// Fail open on unverified edits (oversized/minified/unsupported).
+    Permissive,
+    /// Block syntax regressions on supported files; fail open on oversized/minified/unsupported (default).
+    #[default]
+    Balanced,
+    /// Deny edits to supported-language files that cannot be validated (oversized/minified/unreadable).
+    Strict,
+}
+
+impl HookPolicy {
+    pub fn from_env() -> Self {
+        match std::env::var("SYMPATCH_HOOK_POLICY")
+            .unwrap_or_default()
+            .trim()
+            .to_ascii_lowercase()
+            .as_str()
+        {
+            "permissive" => Self::Permissive,
+            "strict" => Self::Strict,
+            _ => Self::Balanced,
+        }
+    }
+}
+
+/// Effective file-size budget in bytes (override with `SYMPATCH_MAX_FILE_BYTES`, clamped to 4 KiB..64 MiB).
+pub fn max_file_size_bytes() -> u64 {
+    std::env::var("SYMPATCH_MAX_FILE_BYTES")
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .map(|n| n.clamp(4 * 1024, 64 * 1024 * 1024))
+        .unwrap_or(MAX_HOOK_FILE_BYTES)
+}
 
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -182,6 +218,14 @@ pub fn evaluate_tool_call_with_metrics(
 pub fn evaluate_tool_call_full(
     tool_call: &HookToolCall,
 ) -> (PreToolUseOutput, HookMetrics, Option<UndoFileSnapshot>) {
+    evaluate_tool_call_with_policy(tool_call, HookPolicy::from_env(), max_file_size_bytes())
+}
+
+pub fn evaluate_tool_call_with_policy(
+    tool_call: &HookToolCall,
+    policy: HookPolicy,
+    max_file_bytes: u64,
+) -> (PreToolUseOutput, HookMetrics, Option<UndoFileSnapshot>) {
     let name = tool_call.name.to_ascii_lowercase();
     if name.contains("run_command")
         || name.contains("read_file")
@@ -205,11 +249,11 @@ pub fn evaluate_tool_call_full(
             "edit_file" | "replace_file_content" | "multi_replace_file_content"
         )
     {
-        return evaluate_edit_file(args);
+        return evaluate_edit_file(args, policy, max_file_bytes);
     }
 
     if has_write_args || matches!(name.as_str(), "write_file" | "write_to_file") {
-        return evaluate_write_file(&name, args);
+        return evaluate_write_file(&name, args, policy, max_file_bytes);
     }
 
     (PreToolUseOutput::allow(), HookMetrics::default(), None)
@@ -228,9 +272,13 @@ fn extract_path(args: &Value) -> Option<&str> {
     get_key(args, &["Path", "path", "TargetFile", "targetFile"]).and_then(|(_, v)| v.as_str())
 }
 
-/// Returns true if `source` exceeds the size cap or looks like a minified single-line bundle.
+/// Returns true if `source` exceeds the default size cap or looks like a minified single-line bundle.
 pub fn is_too_large_or_minified(source: &str) -> bool {
-    if source.len() as u64 > MAX_HOOK_FILE_BYTES {
+    is_too_large_or_minified_with_limit(source, MAX_HOOK_FILE_BYTES)
+}
+
+pub fn is_too_large_or_minified_with_limit(source: &str, max_file_bytes: u64) -> bool {
+    if source.len() as u64 > max_file_bytes {
         return true;
     }
     let bytes = source.as_bytes();
@@ -249,6 +297,8 @@ pub fn is_too_large_or_minified(source: &str) -> bool {
 fn evaluate_write_file(
     tool_name: &str,
     args: &Value,
+    policy: HookPolicy,
+    max_file_bytes: u64,
 ) -> (PreToolUseOutput, HookMetrics, Option<UndoFileSnapshot>) {
     let mut metrics = HookMetrics::default();
     let Some(path_str) = extract_path(args) else {
@@ -275,8 +325,18 @@ fn evaluate_write_file(
         return (PreToolUseOutput::allow(), metrics, None);
     };
 
-    if is_too_large_or_minified(content) {
+    if is_too_large_or_minified_with_limit(content, max_file_bytes) {
         metrics.skipped_large = true;
+        if policy == HookPolicy::Strict {
+            return (
+                PreToolUseOutput::deny(format!(
+                    "Blocked by sympatch PreToolUse strict policy (FILE_TOO_LARGE / VALIDATION_UNAVAILABLE): {path_str} exceeds {} B or minified line limit ({} B)",
+                    max_file_bytes, MAX_SINGLE_LINE_BYTES
+                )),
+                metrics,
+                None,
+            );
+        }
         return (PreToolUseOutput::allow(), metrics, None);
     }
 
@@ -285,7 +345,7 @@ fn evaluate_write_file(
     let existed_before = path.exists();
     let mut existing_content: Option<String> = None;
     if existed_before
-        && fs::metadata(path).is_ok_and(|m| m.len() <= MAX_HOOK_FILE_BYTES)
+        && fs::metadata(path).is_ok_and(|m| m.len() <= max_file_bytes)
         && let Ok(existing) = fs::read_to_string(path)
     {
         let eol = detect_eol(&existing);
@@ -303,7 +363,8 @@ fn evaluate_write_file(
     }
 
     // Do not falsely reject JSONC comments (`tsconfig.json`, `plugin.json`) or Helm/Jinja YAML templates.
-    let skip_syntax_check = (lang == Language::Json && is_jsonc_path(path_str))
+    let skip_syntax_check = policy == HookPolicy::Permissive
+        || (lang == Language::Json && is_jsonc_path(path_str))
         || (lang == Language::Yaml && is_yaml_template(&final_content));
     if !skip_syntax_check
         && let Ok(errors) = check_syntax_errors(&final_content, lang, path_str)
@@ -331,6 +392,7 @@ fn evaluate_write_file(
                 before_hash: hash::file_hash(&prev),
                 after_hash: hash::file_hash(&final_content),
                 before_content: prev,
+                after_content: Some(final_content.clone()),
                 existed_before: true,
             })
         } else {
@@ -342,6 +404,7 @@ fn evaluate_write_file(
             before_hash: hash::file_hash(""),
             after_hash: hash::file_hash(&final_content),
             before_content: String::new(),
+            after_content: Some(final_content.clone()),
             existed_before: false,
         })
     };
@@ -359,7 +422,11 @@ fn evaluate_write_file(
     (PreToolUseOutput::allow(), metrics, undo_snapshot)
 }
 
-fn evaluate_edit_file(args: &Value) -> (PreToolUseOutput, HookMetrics, Option<UndoFileSnapshot>) {
+fn evaluate_edit_file(
+    args: &Value,
+    policy: HookPolicy,
+    max_file_bytes: u64,
+) -> (PreToolUseOutput, HookMetrics, Option<UndoFileSnapshot>) {
     let mut metrics = HookMetrics::default();
     let Some(path_str) = extract_path(args) else {
         return (PreToolUseOutput::allow(), metrics, None);
@@ -370,16 +437,35 @@ fn evaluate_edit_file(args: &Value) -> (PreToolUseOutput, HookMetrics, Option<Un
     };
 
     // Fast metadata size guard before reading file into memory.
-    if fs::metadata(path).is_ok_and(|m| m.len() > MAX_HOOK_FILE_BYTES) {
+    if fs::metadata(path).is_ok_and(|m| m.len() > max_file_bytes) {
         metrics.skipped_large = true;
+        if policy == HookPolicy::Strict {
+            return (
+                PreToolUseOutput::deny(format!(
+                    "Blocked by sympatch PreToolUse strict policy (FILE_TOO_LARGE): {path_str} exceeds {max_file_bytes} B"
+                )),
+                metrics,
+                None,
+            );
+        }
         return (PreToolUseOutput::allow(), metrics, None);
     }
 
     let Ok(disk_source) = fs::read_to_string(path) else {
         return (PreToolUseOutput::allow(), metrics, None);
     };
-    if is_too_large_or_minified(&disk_source) {
+    if is_too_large_or_minified_with_limit(&disk_source, max_file_bytes) {
         metrics.skipped_large = true;
+        if policy == HookPolicy::Strict {
+            return (
+                PreToolUseOutput::deny(format!(
+                    "Blocked by sympatch PreToolUse strict policy (VALIDATION_UNAVAILABLE): {path_str} appears minified (> {} B/line)",
+                    MAX_SINGLE_LINE_BYTES
+                )),
+                metrics,
+                None,
+            );
+        }
         return (PreToolUseOutput::allow(), metrics, None);
     }
     let eol = detect_eol(&disk_source);
@@ -478,18 +564,18 @@ fn evaluate_edit_file(args: &Value) -> (PreToolUseOutput, HookMetrics, Option<Un
         return (PreToolUseOutput::allow(), HookMetrics::default(), None);
     };
 
-    // Lazy baseline parse: only parse `disk_source` when `simulated` actually has syntax errors.
-    // Cuts syntax-verification CPU cost by ~50% on valid edits.
-    if let Ok(after_errors) = check_syntax_errors(&simulated, lang, path_str)
+    // Differential syntax diagnostics: only parse baseline when `simulated` has errors,
+    // then compare by diagnostic identity so replacing Error A with Error B is caught.
+    if policy != HookPolicy::Permissive
+        && let Ok(after_errors) = check_syntax_errors(&simulated, lang, path_str)
         && !after_errors.is_empty()
     {
-        let before_err_count = check_syntax_errors(&disk_source, lang, path_str)
-            .map(|e| e.len())
-            .unwrap_or(0);
-        if after_errors.len() > before_err_count {
+        let before_errors = check_syntax_errors(&disk_source, lang, path_str).unwrap_or_default();
+        let diff = diff_syntax_diagnostics(&before_errors, &after_errors);
+        if !diff.introduced.is_empty() {
             metrics.syntax_blocked = true;
             return (
-                PreToolUseOutput::deny(format_syntax_deny(path_str, &after_errors)),
+                PreToolUseOutput::deny(format_syntax_deny(path_str, &diff.introduced)),
                 metrics,
                 None,
             );
@@ -502,6 +588,7 @@ fn evaluate_edit_file(args: &Value) -> (PreToolUseOutput, HookMetrics, Option<Un
             before_hash: hash::file_hash(&disk_source),
             after_hash: hash::file_hash(&simulated),
             before_content: disk_source,
+            after_content: Some(simulated),
             existed_before: true,
         })
     } else {
