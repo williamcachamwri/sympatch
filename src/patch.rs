@@ -4,8 +4,8 @@ use similar::TextDiff;
 use crate::error::{Result, SymbolConflictDetails, SympatchError};
 use crate::hash;
 use crate::indent::{
-    Eol, detect_eol, detect_indent_unit, line_indent_at, line_start_offset, normalize_eol,
-    reindent_block,
+    Eol, UTF8_BOM, detect_eol, detect_indent_unit, line_indent_at, line_start_offset,
+    normalize_eol, reindent_block,
 };
 use crate::lang::{
     BodyStyle, ByteSpan, Language, Symbol, SymbolKind, check_syntax_errors, index_source,
@@ -70,9 +70,18 @@ pub enum PatchOp {
         #[serde(default)]
         expected_symbol_hash: Option<String>,
     },
+    EnsureImport {
+        import: String,
+    },
 }
 
 impl PatchOp {
+    /// Returns true when the op is idempotent and commutative across concurrent file edits
+    /// (does not target a specific symbol span or require an `expected_symbol_hash`).
+    pub fn is_commutative(&self) -> bool {
+        matches!(self, Self::EnsureImport { .. })
+    }
+
     /// Returns the symbol query used for concurrency CAS validation.
     pub fn cas_symbol(&self) -> &str {
         match self {
@@ -83,6 +92,7 @@ impl PatchOp {
             | Self::InsertInside { symbol, .. }
             | Self::DeleteSymbol { symbol, .. } => symbol,
             Self::RenameSymbol { symbol, scope, .. } => scope.as_deref().unwrap_or(symbol),
+            Self::EnsureImport { import } => import,
         }
     }
 
@@ -116,6 +126,7 @@ impl PatchOp {
                 expected_symbol_hash,
                 ..
             } => expected_symbol_hash.as_deref(),
+            Self::EnsureImport { .. } => None,
         }
     }
 }
@@ -269,6 +280,9 @@ fn apply_single_op(
     eol: Eol,
     indent_unit: &str,
 ) -> Result<String> {
+    if let PatchOp::EnsureImport { import } = op {
+        return do_ensure_import(source, lang, import, eol);
+    }
     let outline = index_source(source, lang, path_label)?;
 
     match op {
@@ -356,6 +370,7 @@ fn apply_single_op(
             scope.as_deref(),
             expected_symbol_hash.as_deref(),
         ),
+        PatchOp::EnsureImport { .. } => unreachable!(),
     }
 }
 
@@ -973,7 +988,9 @@ fn do_rename_symbol(
         )
     };
 
-    let tree = parse_source(source, lang, path_label)?;
+    let (has_bom, clean) = crate::indent::strip_utf8_bom(source);
+    let bom_shift = if has_bom { UTF8_BOM.len() } else { 0 };
+    let tree = parse_source(clean, lang, path_label)?;
     let mut matches: Vec<ByteSpan> = Vec::new();
     let mut cursor = tree.walk();
     let mut visited_children = false;
@@ -981,8 +998,8 @@ fn do_rename_symbol(
     loop {
         let node = cursor.node();
         if !visited_children {
-            let start = node.start_byte();
-            let end = node.end_byte();
+            let start = node.start_byte() + bom_shift;
+            let end = node.end_byte() + bom_shift;
             if start >= search_range.start
                 && end <= search_range.end
                 && is_identifier_node_kind(node.kind())
@@ -1045,6 +1062,355 @@ fn is_identifier_node_kind(kind: &str) -> bool {
             | "constant"
             | "name"
     )
+}
+
+fn compact_ws(s: &str) -> String {
+    s.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn do_ensure_import(source: &str, lang: Language, raw_import: &str, eol: Eol) -> Result<String> {
+    let trimmed = trim_outer_blank_lines(raw_import).trim();
+    if trimmed.is_empty() {
+        return Err(SympatchError::InvalidOperation {
+            message: "ensure_import statement must not be empty".into(),
+        });
+    }
+
+    if matches!(
+        lang,
+        Language::Json
+            | Language::Toml
+            | Language::Yaml
+            | Language::Markdown
+            | Language::Html
+            | Language::Css
+    ) {
+        return Err(SympatchError::InvalidOperation {
+            message: format!("ensure_import is not supported for {} files", lang.as_str()),
+        });
+    }
+
+    let e = eol.as_str();
+    let bom_offset = if source.starts_with(UTF8_BOM) {
+        UTF8_BOM.len()
+    } else {
+        0
+    };
+
+    // Special handling for Go grouped `import ( ... )` blocks and single `import "..."` lines.
+    if lang == Language::Go {
+        return do_ensure_go_import(source, bom_offset, trimmed, eol);
+    }
+
+    // Collect line spans after optional BOM.
+    let lines = collect_line_spans_from(source, bom_offset);
+
+    // 1. Idempotency check: check if statement already exists (ignoring horizontal/vertical whitespace drift).
+    let target_compact = compact_ws(trimmed);
+    if has_matching_import_statement(source, &lines, lang, &target_compact) {
+        return Ok(source.to_string());
+    }
+
+    // 2. Find insertion offset: after the last top-level import block, or after language header.
+    let (insert_at, add_trailing_blank) =
+        find_import_insert_offset(source, &lines, bom_offset, lang);
+
+    let normalized_import = normalize_eol(trimmed, eol);
+    let mut out = String::with_capacity(source.len() + normalized_import.len() + 8);
+    out.push_str(&source[..insert_at]);
+    if insert_at > bom_offset && !source[..insert_at].ends_with('\n') {
+        out.push_str(e);
+    }
+    out.push_str(&normalized_import);
+    out.push_str(e);
+    if add_trailing_blank
+        && insert_at < source.len()
+        && !source[insert_at..].starts_with(['\r', '\n'])
+    {
+        out.push_str(e);
+    }
+    out.push_str(&source[insert_at..]);
+    Ok(out)
+}
+
+fn collect_line_spans_from(source: &str, start_offset: usize) -> Vec<(usize, usize, usize)> {
+    let mut lines = Vec::new();
+    let bytes = source.as_bytes();
+    let mut start = start_offset;
+    let mut i = start_offset;
+    while i < bytes.len() {
+        if bytes[i] == b'\n' {
+            let end_no_eol = if i > start && bytes[i - 1] == b'\r' {
+                i - 1
+            } else {
+                i
+            };
+            lines.push((start, end_no_eol, i + 1));
+            start = i + 1;
+        }
+        i += 1;
+    }
+    if start < bytes.len() {
+        lines.push((start, bytes.len(), bytes.len()));
+    }
+    lines
+}
+
+fn is_import_line_start(line: &str, lang: Language) -> bool {
+    if line.starts_with([' ', '\t']) {
+        return false;
+    }
+    let t = line.trim_start();
+    match lang {
+        Language::Rust => {
+            t.starts_with("use ")
+                || t.starts_with("pub use ")
+                || t.starts_with("pub(crate) use ")
+                || t.starts_with("pub(super) use ")
+        }
+        Language::TypeScript | Language::Tsx | Language::JavaScript | Language::Jsx => {
+            t.starts_with("import ") || t.starts_with("import\"") || t.starts_with("import'")
+        }
+        Language::Python => t.starts_with("import ") || t.starts_with("from "),
+        Language::C | Language::Cpp => {
+            t.starts_with("#include ") || t.starts_with("#include<") || t.starts_with("#include\"")
+        }
+        Language::Java => t.starts_with("import "),
+        Language::CSharp => {
+            t.starts_with("using ") && !t.starts_with("using (") && !t.starts_with("using(")
+        }
+        Language::Php => t.starts_with("use "),
+        Language::Ruby => t.starts_with("require ") || t.starts_with("require_relative "),
+        Language::Bash => t.starts_with("source ") || t.starts_with(". "),
+        _ => false,
+    }
+}
+
+fn statement_end_line_index(
+    source: &str,
+    lines: &[(usize, usize, usize)],
+    start_idx: usize,
+    lang: Language,
+) -> usize {
+    let mut idx = start_idx;
+    match lang {
+        Language::Rust | Language::Java | Language::CSharp | Language::Php => {
+            while idx + 1 < lines.len() {
+                let (ls, le, _) = lines[idx];
+                if source[ls..le].trim_end().ends_with(';') {
+                    break;
+                }
+                idx += 1;
+            }
+        }
+        Language::TypeScript | Language::Tsx | Language::JavaScript | Language::Jsx => {
+            let (ls0, le0, _) = lines[idx];
+            if source[ls0..le0].contains('{') && !source[ls0..le0].contains('}') {
+                while idx + 1 < lines.len() {
+                    idx += 1;
+                    let (ls, le, _) = lines[idx];
+                    if source[ls..le].contains('}') {
+                        break;
+                    }
+                }
+            }
+        }
+        Language::Python => {
+            let (ls0, le0, _) = lines[idx];
+            if source[ls0..le0].contains('(') && !source[ls0..le0].contains(')') {
+                while idx + 1 < lines.len() {
+                    idx += 1;
+                    let (ls, le, _) = lines[idx];
+                    if source[ls..le].contains(')') {
+                        break;
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+    idx
+}
+
+fn has_matching_import_statement(
+    source: &str,
+    lines: &[(usize, usize, usize)],
+    lang: Language,
+    target_compact: &str,
+) -> bool {
+    let mut i = 0usize;
+    while i < lines.len() {
+        let (ls, le, _) = lines[i];
+        let line = &source[ls..le];
+        if is_import_line_start(line, lang) {
+            let end_idx = statement_end_line_index(source, lines, i, lang);
+            let stmt_slice = &source[lines[i].0..lines[end_idx].1];
+            if compact_ws(stmt_slice) == target_compact {
+                return true;
+            }
+            i = end_idx + 1;
+        } else {
+            i += 1;
+        }
+    }
+    false
+}
+
+fn find_import_insert_offset(
+    source: &str,
+    lines: &[(usize, usize, usize)],
+    bom_offset: usize,
+    lang: Language,
+) -> (usize, bool) {
+    // 1. If any top-level imports already exist, insert immediately after the last one.
+    let mut last_import_end: Option<usize> = None;
+    let mut i = 0usize;
+    while i < lines.len() {
+        let (ls, le, _) = lines[i];
+        let line = &source[ls..le];
+        if is_import_line_start(line, lang) {
+            let end_idx = statement_end_line_index(source, lines, i, lang);
+            last_import_end = Some(lines[end_idx].2);
+            i = end_idx + 1;
+        } else {
+            i += 1;
+        }
+    }
+    if let Some(pos) = last_import_end {
+        return (pos, false);
+    }
+
+    // 2. No imports yet: insert right after the language-specific leading header.
+    let mut header_end = bom_offset;
+    let mut idx = 0usize;
+    while idx < lines.len() {
+        let (ls, le, next_start) = lines[idx];
+        let line = source[ls..le].trim();
+        if line.is_empty() {
+            header_end = next_start;
+            idx += 1;
+            continue;
+        }
+        let is_header = match lang {
+            Language::Rust => {
+                line.starts_with("//!")
+                    || line.starts_with("#![")
+                    || line.starts_with("extern crate ")
+            }
+            Language::TypeScript | Language::Tsx | Language::JavaScript | Language::Jsx => {
+                line.starts_with("\"use ") || line.starts_with("'use ") || line.starts_with("//")
+            }
+            Language::Python => {
+                line.starts_with("#!") || line.starts_with("# -*-") || line.starts_with("# coding")
+            }
+            Language::C | Language::Cpp => line == "#pragma once",
+            Language::Java => line.starts_with("package "),
+            Language::CSharp => line.starts_with("namespace ") && line.ends_with(';'),
+            Language::Php => {
+                line.starts_with("<?php")
+                    || line.starts_with("declare(")
+                    || (line.starts_with("namespace ") && line.ends_with(';'))
+            }
+            Language::Ruby => line.starts_with("# frozen_string_literal") || line.starts_with("#!"),
+            Language::Bash => line.starts_with("#!") || line.starts_with("set -"),
+            _ => false,
+        };
+        if is_header {
+            header_end = next_start;
+            idx += 1;
+        } else {
+            break;
+        }
+    }
+    (header_end, true)
+}
+
+fn do_ensure_go_import(
+    source: &str,
+    bom_offset: usize,
+    raw_import: &str,
+    eol: Eol,
+) -> Result<String> {
+    let e = eol.as_str();
+    let spec = raw_import
+        .strip_prefix("import ")
+        .map(str::trim)
+        .unwrap_or(raw_import);
+    let spec_compact = compact_ws(spec);
+    let lines = collect_line_spans_from(source, bom_offset);
+
+    // Check existing grouped `import ( ... )` block or single `import "..."` lines.
+    let mut group_close_line_start: Option<usize> = None;
+    let mut last_single_import_end: Option<usize> = None;
+    let mut package_line_end: Option<usize> = None;
+
+    let mut i = 0usize;
+    while i < lines.len() {
+        let (ls, le, next_start) = lines[i];
+        let trimmed = source[ls..le].trim();
+        if trimmed.starts_with("package ") && package_line_end.is_none() {
+            package_line_end = Some(next_start);
+        } else if trimmed.starts_with("import (") || trimmed == "import(" {
+            let mut j = i + 1;
+            while j < lines.len() {
+                let (jls, jle, _) = lines[j];
+                let inner = source[jls..jle].trim();
+                if inner == ")" {
+                    group_close_line_start = Some(jls);
+                    break;
+                }
+                if compact_ws(inner) == spec_compact {
+                    return Ok(source.to_string());
+                }
+                j += 1;
+            }
+            i = j + 1;
+            continue;
+        } else if let Some(rest) = trimmed.strip_prefix("import ") {
+            if compact_ws(rest.trim()) == spec_compact {
+                return Ok(source.to_string());
+            }
+            last_single_import_end = Some(next_start);
+        }
+        i += 1;
+    }
+
+    if let Some(close_start) = group_close_line_start {
+        let inserted = format!("\t{spec}{e}");
+        let mut out = String::with_capacity(source.len() + inserted.len());
+        out.push_str(&source[..close_start]);
+        out.push_str(&inserted);
+        out.push_str(&source[close_start..]);
+        return Ok(out);
+    }
+
+    if let Some(pos) = last_single_import_end {
+        let inserted = format!("import {spec}{e}");
+        let mut out = String::with_capacity(source.len() + inserted.len());
+        out.push_str(&source[..pos]);
+        if pos > bom_offset && !source[..pos].ends_with('\n') {
+            out.push_str(e);
+        }
+        out.push_str(&inserted);
+        out.push_str(&source[pos..]);
+        return Ok(out);
+    }
+
+    let pos = package_line_end.unwrap_or(bom_offset);
+    let mut out = String::with_capacity(source.len() + spec.len() + 16);
+    out.push_str(&source[..pos]);
+    if pos > bom_offset && !source[..pos].ends_with('\n') {
+        out.push_str(e);
+    }
+    if pos > bom_offset {
+        out.push_str(e);
+    }
+    out.push_str(&format!("import {spec}{e}"));
+    if pos < source.len() && !source[pos..].starts_with(['\r', '\n']) {
+        out.push_str(e);
+    }
+    out.push_str(&source[pos..]);
+    Ok(out)
 }
 
 #[cfg(test)]

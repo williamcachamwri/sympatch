@@ -11,6 +11,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::{Result, SymbolConflictDetails, SympatchError};
 use crate::hash;
+use crate::history::{self, UndoFileSnapshot};
 use crate::lang::{Language, Outline, index_source, resolve_symbol};
 use crate::patch::{
     PatchOp, PatchOptions, PatchOutcome, SymbolReadResult, apply_ops_in_memory, read_symbol,
@@ -25,7 +26,7 @@ fn process_lock_table() -> &'static Mutex<HashMap<PathBuf, Arc<Mutex<()>>>> {
 
 /// Acquire deterministic in-process + OS-level exclusive advisory locks for `paths`,
 /// sorted by canonical path so concurrent multi-file batches cannot deadlock.
-fn with_path_locks<T>(paths: &[PathBuf], f: impl FnOnce() -> Result<T>) -> Result<T> {
+pub(crate) fn with_path_locks<T>(paths: &[PathBuf], f: impl FnOnce() -> Result<T>) -> Result<T> {
     let mut canonical: Vec<PathBuf> = paths
         .iter()
         .map(|p| fs::canonicalize(p).unwrap_or_else(|_| p.clone()))
@@ -92,9 +93,10 @@ fn with_path_locks<T>(paths: &[PathBuf], f: impl FnOnce() -> Result<T>) -> Resul
 }
 
 /// Atomically write `content` to `target` by writing to a sibling temp file,
-/// syncing to disk, closing the handle, and renaming over `target`.
-fn atomic_write_file(target: &Path, content: &str) -> Result<()> {
+/// preserving existing file permissions, syncing to disk, closing the handle, and renaming.
+pub(crate) fn atomic_write_file(target: &Path, content: &str) -> Result<()> {
     let parent = target.parent().unwrap_or_else(|| Path::new("."));
+    let existing_perms = fs::metadata(target).ok().map(|m| m.permissions());
     let pid = std::process::id();
     let seq = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
     let tmp_path = parent.join(format!(".sympatch.{pid}.{seq}.tmp"));
@@ -116,6 +118,10 @@ fn atomic_write_file(target: &Path, content: &str) -> Result<()> {
             path: tmp_path.display().to_string(),
             source,
         });
+    }
+
+    if let Some(perms) = existing_perms {
+        let _ = fs::set_permissions(&tmp_path, perms);
     }
 
     // Retry briefly on Windows in case a transient scanner/indexer holds a read handle.
@@ -202,6 +208,8 @@ pub struct FilePatchResult {
     pub dry_run: bool,
     pub merged_concurrently: bool,
     pub syntax_valid: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub undo_id: Option<String>,
     pub diff: String,
 }
 
@@ -219,6 +227,8 @@ pub struct BatchPatchResult {
     pub dry_run: bool,
     pub files_modified: usize,
     pub files_merged_concurrently: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub undo_id: Option<String>,
     pub results: Vec<FilePatchResult>,
 }
 
@@ -236,10 +246,17 @@ pub fn patch_file(req: &FilePatchRequest) -> Result<FilePatchResult> {
     let paths = vec![req.path.clone()];
     with_path_locks(&paths, || {
         let planned = plan_file_patch(req, req.dry_run, req.allow_syntax_errors)?;
+        let mut undo_id = None;
         if !planned.dry_run && planned.outcome.changed {
             atomic_write_file(&planned.path, &planned.outcome.patched_source)?;
+            undo_id = history::record_transaction(vec![UndoFileSnapshot {
+                path: planned.path.clone(),
+                before_hash: planned.outcome.before_file_hash.clone(),
+                after_hash: planned.outcome.after_file_hash.clone(),
+                before_content: planned.original_source.clone(),
+            }]);
         }
-        Ok(to_file_result(planned))
+        Ok(to_file_result(planned, undo_id))
     })
 }
 
@@ -300,6 +317,18 @@ pub fn patch_batch(req: &BatchPatchRequest) -> Result<BatchPatchResult> {
             }
         }
 
+        let mut undo_snapshots = Vec::with_capacity(written_indices.len());
+        for &idx in &written_indices {
+            let plan = &plans[idx];
+            undo_snapshots.push(UndoFileSnapshot {
+                path: plan.path.clone(),
+                before_hash: plan.outcome.before_file_hash.clone(),
+                after_hash: plan.outcome.after_file_hash.clone(),
+                before_content: plan.original_source.clone(),
+            });
+        }
+        let undo_id = history::record_transaction(undo_snapshots);
+
         let mut files_modified = 0usize;
         let mut files_merged_concurrently = 0usize;
         let mut results = Vec::with_capacity(plans.len());
@@ -310,19 +339,20 @@ pub fn patch_batch(req: &BatchPatchRequest) -> Result<BatchPatchResult> {
             if plan.merged_concurrently {
                 files_merged_concurrently += 1;
             }
-            results.push(to_file_result(plan));
+            results.push(to_file_result(plan, None));
         }
 
         Ok(BatchPatchResult {
             dry_run: req.dry_run,
             files_modified,
             files_merged_concurrently,
+            undo_id,
             results,
         })
     })
 }
 
-fn to_file_result(plan: PlannedFileWrite) -> FilePatchResult {
+fn to_file_result(plan: PlannedFileWrite, undo_id: Option<String>) -> FilePatchResult {
     FilePatchResult {
         path: plan.outcome.path,
         language: plan.outcome.language,
@@ -333,6 +363,7 @@ fn to_file_result(plan: PlannedFileWrite) -> FilePatchResult {
         dry_run: plan.dry_run,
         merged_concurrently: plan.merged_concurrently,
         syntax_valid: plan.outcome.syntax_valid,
+        undo_id,
         diff: plan.outcome.diff,
     }
 }
@@ -364,6 +395,11 @@ fn plan_file_patch(
     // Check CAS preconditions for every op BEFORE applying sequential ops.
     let mut validated_symbols: HashSet<String> = HashSet::new();
     for op in &req.ops {
+        // Commutative idempotent ops (such as `ensure_import`) auto-merge safely across concurrent drift.
+        if op.is_commutative() {
+            continue;
+        }
+
         // File-wide rename cannot safely auto-merge when another agent changed the file,
         // because new references to the old identifier may have been added elsewhere.
         if file_drifted && matches!(op, PatchOp::RenameSymbol { scope: None, .. }) {
@@ -507,6 +543,7 @@ fn clear_op_hash(op: &PatchOp) -> PatchOp {
             scope,
             expected_symbol_hash: None,
         },
+        PatchOp::EnsureImport { import } => PatchOp::EnsureImport { import },
     }
 }
 

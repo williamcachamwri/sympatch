@@ -1,9 +1,11 @@
 pub mod error;
 pub mod hash;
+pub mod history;
 pub mod hook;
 pub mod indent;
 pub mod lang;
 pub mod mcp;
 pub mod merge;
 pub mod patch;
+pub mod refs;
 pub mod stats;
