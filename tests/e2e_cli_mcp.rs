@@ -359,3 +359,86 @@ fn cross_process_concurrent_cli_agents_auto_merge_disjoint_symbols() {
         );
     }
 }
+
+#[test]
+fn cli_hook_pre_tool_use_guards_syntax_and_heals_drift() {
+    let dir = TempDir::new().unwrap();
+    let file = dir.path().join("hooked.rs");
+    fs::write(
+        &file,
+        "impl Calc {\r\n    pub fn sum(&self, a: i32) -> i32 {\r\n        a + 1\r\n    }\r\n}\r\n",
+    )
+    .unwrap();
+
+    // 1. Drifted indentation + LF target -> allow + overwrite with exact CRLF/4-space Target & Replacement
+    let heal_payload = json!({
+        "hookEventName": "PreToolUse",
+        "toolCall": {
+            "id": "call_1",
+            "name": "edit_file",
+            "args": {
+                "Path": file.to_str().unwrap(),
+                "Target": "pub fn sum(&self, a: i32) -> i32 {\n    a + 1\n}",
+                "Replacement": "pub fn sum(&self, a: i32) -> i32 {\n    a + 10\n}"
+            }
+        }
+    });
+
+    let mut child = Command::new(bin_path())
+        .args(["hook", "pre-tool-use"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .as_mut()
+        .unwrap()
+        .write_all(heal_payload.to_string().as_bytes())
+        .unwrap();
+    let out = child.wait_with_output().unwrap();
+    assert!(out.status.success());
+    let resp: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(resp["decision"], "allow");
+    assert_eq!(
+        resp["overwrite"]["Target"].as_str().unwrap(),
+        "    pub fn sum(&self, a: i32) -> i32 {\r\n        a + 1\r\n    }"
+    );
+    assert_eq!(
+        resp["overwrite"]["Replacement"].as_str().unwrap(),
+        "    pub fn sum(&self, a: i32) -> i32 {\r\n        a + 10\r\n    }"
+    );
+
+    // 2. Broken syntax edit_file -> deny with syntax guard message
+    let bad_payload = json!({
+        "hookEventName": "PreToolUse",
+        "toolCall": {
+            "id": "call_2",
+            "name": "edit_file",
+            "args": {
+                "Path": file.to_str().unwrap(),
+                "Target": "        a + 1",
+                "Replacement": "        let x = (;"
+            }
+        }
+    });
+    let mut child = Command::new(bin_path())
+        .args(["hook", "pre-tool-use"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .as_mut()
+        .unwrap()
+        .write_all(bad_payload.to_string().as_bytes())
+        .unwrap();
+    let out = child.wait_with_output().unwrap();
+    assert!(out.status.success());
+    let resp: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(resp["decision"], "deny");
+    assert!(resp["reason"].as_str().unwrap().contains("syntax guard"));
+}

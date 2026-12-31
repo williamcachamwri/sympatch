@@ -8,6 +8,7 @@ use clap::{Parser, Subcommand, ValueEnum};
 use serde_json::json;
 
 use sympatch::error::{Result, SympatchError};
+use sympatch::hook;
 use sympatch::mcp;
 use sympatch::merge::{
     BatchPatchRequest, FilePatchRequest, outline_file, patch_batch, patch_file,
@@ -87,6 +88,17 @@ enum Command {
     },
     /// Start the native MCP JSON-RPC 2.0 server over stdio.
     Mcp,
+    /// Run as an Antigravity lifecycle hook (reads JSON from stdin, prints JSON decision to stdout).
+    Hook {
+        #[command(subcommand)]
+        event: HookEvent,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum HookEvent {
+    /// PreToolUse hook: auto-heals edit_file indentation/EOL drift and enforces Tree-sitter syntax verification.
+    PreToolUse,
 }
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
@@ -371,6 +383,14 @@ fn run(cli: Cli) -> Result<()> {
             path: "<stdio>".into(),
             source,
         }),
+        Command::Hook { event } => match event {
+            HookEvent::PreToolUse => {
+                hook::run_pre_tool_use_stdio().map_err(|source| SympatchError::Io {
+                    path: "<stdio>".into(),
+                    source,
+                })
+            }
+        },
     }
 }
 
