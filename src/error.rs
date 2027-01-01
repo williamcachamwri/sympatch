@@ -55,7 +55,7 @@ pub fn diff_syntax_diagnostics(
         if let Some(bucket) = remaining_before.get_mut(&key)
             && !bucket.is_empty()
         {
-            bucket.remove(0);
+            bucket.pop();
             unchanged_count += 1;
             continue;
         }
@@ -314,7 +314,7 @@ impl SympatchError {
                 code: "VALIDATION_UNAVAILABLE".into(),
                 message: self.to_string(),
                 retryable: false,
-                recovery_hint: Some("Switch SYMPATCH_HOOK_POLICY from strict to balanced/permissive if unvalidated writes are intended.".into()),
+                recovery_hint: Some("Check the reported path, validation tool and project configuration.".into()),
                 details: Some(serde_json::json!({
                     "path": path,
                     "reason": reason,

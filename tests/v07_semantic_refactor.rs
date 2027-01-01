@@ -161,10 +161,10 @@ fn move_symbol_cross_file_atomic_preserves_docs_and_supports_undo_redo() {
 }
 
 #[test]
-fn organize_imports_is_commutative_and_unused_imports_covers_multiple_languages() {
+fn organize_imports_requires_current_base_and_unused_imports_covers_multiple_languages() {
     let dir = TempDir::new().unwrap();
 
-    // 1. OrganizeImports is idempotent AND auto-merges concurrently with a disjoint symbol edit!
+    // 1. OrganizeImports requires a fresh baseline.
     let rs = dir.path().join("imports.rs");
     fs::write(
         &rs,
@@ -186,15 +186,16 @@ fn organize_imports_is_commutative_and_unused_imports_covers_multiple_languages(
     })
     .unwrap();
 
-    // Agent B uses STALE base_file_hash to run OrganizeImports -> commutative auto-merge succeeds!
-    let merged = patch_file(&FilePatchRequest {
+    let mut request = FilePatchRequest {
         path: rs.clone(),
         ops: vec![PatchOp::OrganizeImports],
         base_file_hash: Some(base.file_hash.clone()),
         ..Default::default()
-    })
-    .unwrap();
-    assert!(merged.merged_concurrently);
+    };
+    assert!(patch_file(&request).is_err());
+    request.base_file_hash = Some(outline_file(&rs).unwrap().file_hash);
+    let merged = patch_file(&request).unwrap();
+    assert!(!merged.merged_concurrently);
     let content = fs::read_to_string(&rs).unwrap();
     assert!(
         content.contains("use std::collections::HashMap;\nuse std::sync::Arc;\n\npub fn alpha()")
@@ -451,12 +452,33 @@ fn mcp_cancellation_latency_histogram_and_stderr_structured_logging() {
     fs::write(&rs, orig).unwrap();
     let p = rs.to_str().unwrap();
 
+    // Hold the normal OS lock so that the patch cannot race the cancellation.
+    let canonical = fs::canonicalize(&rs)
+        .unwrap()
+        .to_string_lossy()
+        .into_owned();
+    #[cfg(windows)]
+    let canonical = canonical.to_lowercase();
+    let locks = std::env::temp_dir().join("sympatch-locks");
+    fs::create_dir_all(&locks).unwrap();
+    let lock = fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .read(true)
+        .open(locks.join(format!(
+            "{}.lock",
+            sympatch::hash::path_lock_key(&canonical)
+        )))
+        .unwrap();
+    lock.lock().unwrap();
     let msgs = [
-        // Record cancellation before request 42 arrives ($/cancelRequest) and before 43 (notifications/cancelled)
-        json!({"jsonrpc":"2.0","method":"$/cancelRequest","params":{"id":42}}).to_string(),
+        // Unknown IDs must be ignored. A later request may reuse the same id.
+        json!({"jsonrpc":"2.0","method":"$/cancelRequest","params":{"id":44}}).to_string(),
         json!({"jsonrpc":"2.0","id":42,"method":"tools/call","params":{"name":"sympatch_patch","arguments":{"path":p,"ops":[{"op":"replace_body","symbol":"hello","content":"999"}]}}}).to_string(),
-        json!({"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":"req-43"}}).to_string(),
+        json!({"jsonrpc":"2.0","method":"$/cancelRequest","params":{"id":42}}).to_string(),
         json!({"jsonrpc":"2.0","id":"req-43","method":"tools/call","params":{"name":"sympatch_outline","arguments":{"path":p}}}).to_string(),
+        json!({"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":"req-43"}}).to_string(),
         // Normal requests populate runtime latency histogram
         json!({"jsonrpc":"2.0","id":44,"method":"tools/call","params":{"name":"sympatch_outline","arguments":{"path":p}}}).to_string(),
         json!({"jsonrpc":"2.0","id":45,"method":"tools/call","params":{"name":"sympatch_refactor","arguments":{"action":"unused_imports","path":p}}}).to_string(),
@@ -483,6 +505,8 @@ fn mcp_cancellation_latency_histogram_and_stderr_structured_logging() {
         .write_all(msgs.as_bytes())
         .unwrap();
     drop(child.stdin.take());
+    std::thread::sleep(std::time::Duration::from_millis(180));
+    lock.unlock().unwrap();
     let out = child.wait_with_output().unwrap();
     assert!(out.status.success());
 

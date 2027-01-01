@@ -1,6 +1,11 @@
-use std::collections::{BTreeMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap};
 use std::io::{self, BufRead, Write};
 use std::path::PathBuf;
+use std::sync::{
+    Arc, Mutex,
+    atomic::{AtomicU8, Ordering},
+    mpsc,
+};
 use std::time::Instant;
 
 use serde::{Deserialize, Serialize};
@@ -16,7 +21,7 @@ use crate::lang::{Language, SymbolKind};
 use crate::lsp;
 use crate::merge::{
     BatchPatchRequest, FilePatchRequest, OutlineFilter, filter_outline_symbols, outline_file,
-    patch_batch, patch_file, read_lines_from_file, read_symbol_slice_from_file,
+    patch_batch, patch_file, read_lines_from_file, read_symbols_from_file,
 };
 use crate::patch::PatchOp;
 use crate::refactor;
@@ -24,31 +29,26 @@ use crate::refs::{self, ProjectRenameRequest};
 use crate::stats;
 
 const PROTOCOL_VERSION: &str = "2024-11-05";
-const MAX_CANCELLED_IDS: usize = 256;
-
-#[derive(Default)]
-struct ServerState {
-    cancelled_ids: HashSet<String>,
-    cancelled_order: VecDeque<String>,
+const RUNNING: u8 = 0;
+const CANCELLED: u8 = 1;
+const WRITING: u8 = 2;
+thread_local! {
+    static ACTIVE: std::cell::RefCell<Option<Arc<AtomicU8>>> = const {std::cell::RefCell::new(None)};
 }
 
-impl ServerState {
-    fn mark_cancelled(&mut self, id: &Value) {
-        let key = id.to_string();
-        if self.cancelled_ids.insert(key.clone()) {
-            self.cancelled_order.push_back(key);
-            while self.cancelled_order.len() > MAX_CANCELLED_IDS {
-                if let Some(old) = self.cancelled_order.pop_front() {
-                    self.cancelled_ids.remove(&old);
-                }
-            }
+// An admitted transaction must run to commit or rollback, even if a late cancel arrives.
+pub(crate) fn before_write() -> crate::error::Result<()> {
+    ACTIVE.with_borrow(|current| {
+        if let Some(flag) = current
+            && flag.compare_exchange(RUNNING, WRITING, Ordering::AcqRel, Ordering::Acquire)
+                == Err(CANCELLED)
+        {
+            return Err(SympatchError::InvalidOperation {
+                message: "Request cancelled".into(),
+            });
         }
-    }
-
-    fn take_cancelled(&mut self, id: &Value) -> bool {
-        let key = id.to_string();
-        self.cancelled_ids.remove(&key)
-    }
+        Ok(())
+    })
 }
 
 #[derive(Debug, Deserialize)]
@@ -83,83 +83,118 @@ struct JsonRpcError {
 pub fn run_stdio() -> io::Result<()> {
     let stdin = io::stdin();
     let stdout = io::stdout();
-    serve(stdin.lock(), stdout.lock())
+    serve(stdin.lock(), stdout)
 }
 
 /// Generic MCP JSON-RPC 2.0 transport loop (line-delimited JSON).
 /// Supports request cancellation notifications (`$/cancelRequest` & `notifications/cancelled`)
 /// and cleanly shuts down pooled LSP sessions on EOF.
-pub fn serve<R: BufRead, W: Write>(mut reader: R, mut writer: W) -> io::Result<()> {
-    let mut state = ServerState::default();
-    let mut line = String::new();
-    loop {
-        line.clear();
-        let n = reader.read_line(&mut line)?;
-        if n == 0 {
-            break;
+pub fn serve<R: BufRead, W: Write + Send>(reader: R, mut writer: W) -> io::Result<()> {
+    type Job = (serde_json::Result<JsonRpcRequest>, Arc<AtomicU8>);
+    let live = Mutex::new(HashMap::<String, Arc<AtomicU8>>::new());
+    let result = std::thread::scope(|scope| {
+        let (tx, rx) = mpsc::sync_channel::<Job>(256);
+        let registry = &live;
+        let worker = scope.spawn(move || -> io::Result<()> {
+            for (request, flag) in rx {
+                let response = match request {
+                    Ok(req) => {
+                        let id = req.id.clone().unwrap_or_default();
+                        ACTIVE.set(Some(flag.clone()));
+                        let result = if flag.load(Ordering::Acquire) == CANCELLED {
+                            None
+                        } else {
+                            handle_request(req)
+                        };
+                        ACTIVE.set(None);
+                        let mut pending = registry.lock().unwrap();
+                        if pending
+                            .get(&id.to_string())
+                            .is_some_and(|v| Arc::ptr_eq(v, &flag))
+                        {
+                            pending.remove(&id.to_string());
+                        }
+                        drop(pending);
+                        if flag.load(Ordering::Acquire) == CANCELLED {
+                            stats::emit_structured_log(
+                                &json!({"event":"mcp_request_cancelled","request_id":id}),
+                            );
+                            Some(JsonRpcResponse {
+                                jsonrpc: "2.0",
+                                id,
+                                result: None,
+                                error: Some(JsonRpcError {
+                                    code: -32800,
+                                    message: "Request cancelled".into(),
+                                    data: Some(json!({"code":"REQUEST_CANCELLED"})),
+                                }),
+                            })
+                        } else {
+                            result
+                        }
+                    }
+                    Err(e) => Some(JsonRpcResponse {
+                        jsonrpc: "2.0",
+                        id: Value::Null,
+                        result: None,
+                        error: Some(JsonRpcError {
+                            code: -32700,
+                            message: format!("parse error: {e}"),
+                            data: None,
+                        }),
+                    }),
+                };
+                if let Some(resp) = response {
+                    serde_json::to_writer(&mut writer, &resp)?;
+                    writer.write_all(b"\n")?;
+                    writer.flush()?;
+                }
+            }
+            Ok(())
+        });
+        for line in reader.lines() {
+            let line = line?;
+            if line.trim().is_empty() {
+                continue;
+            }
+            let request = serde_json::from_str::<JsonRpcRequest>(&line);
+            let flag = Arc::new(AtomicU8::new(RUNNING));
+            if let Ok(req) = &request {
+                if let Some(id) = &req.id {
+                    live.lock().unwrap().insert(id.to_string(), flag.clone());
+                } else {
+                    if matches!(
+                        req.method.as_str(),
+                        "$/cancelRequest" | "notifications/cancelled"
+                    ) && let Some(id) =
+                        req.params.get("requestId").or_else(|| req.params.get("id"))
+                        && let Some(active) = live.lock().unwrap().get(&id.to_string())
+                    {
+                        let _ = active.compare_exchange(
+                            RUNNING,
+                            CANCELLED,
+                            Ordering::AcqRel,
+                            Ordering::Acquire,
+                        );
+                    }
+                    continue;
+                }
+            }
+            if tx.send((request, flag)).is_err() {
+                break;
+            }
         }
-        let trimmed = line.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-
-        let response = match serde_json::from_str::<JsonRpcRequest>(trimmed) {
-            Ok(req) => handle_request(req, &mut state),
-            Err(e) => Some(JsonRpcResponse {
-                jsonrpc: "2.0",
-                id: Value::Null,
-                result: None,
-                error: Some(JsonRpcError {
-                    code: -32700,
-                    message: format!("parse error: {e}"),
-                    data: None,
-                }),
-            }),
-        };
-
-        if let Some(resp) = response {
-            serde_json::to_writer(&mut writer, &resp)?;
-            writer.write_all(b"\n")?;
-            writer.flush()?;
-        }
-    }
+        drop(tx);
+        worker
+            .join()
+            .map_err(|_| io::Error::other("MCP worker terminated"))?
+    });
     lsp::shutdown_all_sessions();
-    Ok(())
+    result
 }
 
-fn handle_request(req: JsonRpcRequest, state: &mut ServerState) -> Option<JsonRpcResponse> {
-    // Notifications have no `id` and must not receive a JSON-RPC response.
-    let Some(id) = req.id else {
-        if (req.method == "$/cancelRequest" || req.method == "notifications/cancelled")
-            && let Some(cid) = req.params.get("id").or_else(|| req.params.get("requestId"))
-        {
-            state.mark_cancelled(cid);
-            stats::emit_structured_log(&json!({
-                "event": "mcp_cancel_recorded",
-                "request_id": cid
-            }));
-        }
-        return None;
-    };
-
-    if state.take_cancelled(&id) {
-        stats::emit_structured_log(&json!({
-            "event": "mcp_request_cancelled",
-            "method": req.method,
-            "request_id": id
-        }));
-        return Some(JsonRpcResponse {
-            jsonrpc: "2.0",
-            id,
-            result: None,
-            error: Some(JsonRpcError {
-                code: -32800,
-                message: "Request cancelled".into(),
-                data: Some(json!({ "code": "REQUEST_CANCELLED" })),
-            }),
-        });
-    }
-
+fn handle_request(req: JsonRpcRequest) -> Option<JsonRpcResponse> {
+    let id = req.id?;
     let (result, error) = match req.method.as_str() {
         "initialize" => {
             let client_ver = req
@@ -168,7 +203,7 @@ fn handle_request(req: JsonRpcRequest, state: &mut ServerState) -> Option<JsonRp
                 .and_then(Value::as_str)
                 .unwrap_or(PROTOCOL_VERSION);
             let res = json!({
-                "protocolVersion": client_ver,
+                "protocolVersion": match client_ver { "2025-03-26" | "2025-06-18" | "2025-11-25" => client_ver, _=> PROTOCOL_VERSION },
                 "capabilities": {
                     "tools": {}
                 },
@@ -204,6 +239,22 @@ fn handle_request(req: JsonRpcRequest, state: &mut ServerState) -> Option<JsonRp
 }
 
 fn tool_definitions() -> Value {
+    let operation = json!({
+        "type":"object","additionalProperties":false,"required":["op"],
+        "properties":{
+            "op":{"type":"string","enum":["replace_symbol","replace_body","replace_signature","insert_before","insert_after","insert_inside","delete_symbol","rename_symbol","ensure_import","remove_import","organize_imports","create_file","replace_lines"]},
+            "symbol":{"type":"string","description":"Required for symbol operations. Use a qualified name and optional #ordinal."},
+            "content":{"type":"string","description":"Required for replacements, insertions and create_file."},
+            "expected_symbol_hash":{"type":"string"},
+            "new_name":{"type":"string","description":"Required for rename_symbol."},
+            "import":{"type":"string","description":"Required for ensure_import and remove_import. One declaration."},
+            "scope":{"type":"string"},"preserve_leading":{"type":"boolean"},
+            "position":{"type":"string","enum":["top","bottom"]},
+            "start_line":{"type":"integer","minimum":1,"description":"Required for replace_lines."},
+            "end_line":{"type":"integer","minimum":1,"description":"Required for replace_lines, inclusive."},
+            "auto_indent":{"type":"boolean"}
+        }
+    });
     json!([
         {
             "name": "sympatch_outline",
@@ -254,7 +305,7 @@ fn tool_definitions() -> Value {
                         "type": "array",
                         "minItems": 1,
                         "description": "Ordered list of patch operations (replace_symbol, replace_body, replace_signature, insert_before, insert_after, insert_inside, delete_symbol, rename_symbol, ensure_import, remove_import, organize_imports, create_file, replace_lines).",
-                        "items": { "type": "object" }
+                        "items": operation
                     },
                     "base_file_hash": {
                         "type": "string",
@@ -285,7 +336,10 @@ fn tool_definitions() -> Value {
                     "files": {
                         "type": "array",
                         "minItems": 1,
-                        "items": { "type": "object" }
+                        "items": { "type":"object","required":["path","ops"],"additionalProperties":false,
+                            "properties":{"path":{"type":"string"},"ops":{"type":"array","minItems":1,"items":operation},
+                                "base_file_hash":{"type":"string"},"base_symbol_hashes":{"type":"object","additionalProperties":{"type":"string"}},
+                                "verify_compiler":{"type":"boolean"},"allow_syntax_errors":{"type":"boolean"},"dry_run":{"type":"boolean"}}}
                     },
                     "idempotency_key": { "type": "string" },
                     "dry_run": { "type": "boolean", "default": false },
@@ -436,12 +490,14 @@ fn tool_definitions() -> Value {
 }
 
 #[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct StatsArgs {
     #[serde(default)]
     reset: bool,
 }
 
 #[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct UndoArgs {
     #[serde(default)]
     list: bool,
@@ -454,6 +510,7 @@ struct UndoArgs {
 }
 
 #[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct RecoverArgs {
     #[serde(default)]
     dry_run: bool,
@@ -483,6 +540,7 @@ struct RefsArgs {
 }
 
 #[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct RefactorArgs {
     action: String,
     #[serde(default)]
@@ -535,6 +593,7 @@ struct ImpactArgs {
 }
 
 #[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct RenameProjectArgs {
     #[serde(alias = "root")]
     path: PathBuf,
@@ -586,6 +645,7 @@ struct ReadArgs {
 }
 
 #[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct PatchArgs {
     path: PathBuf,
     ops: Vec<PatchOp>,
@@ -698,26 +758,15 @@ fn handle_tool_call(params: &Value) -> std::result::Result<Value, JsonRpcError> 
                     })
                 }
             } else {
-                let mut reads = Vec::with_capacity(args.symbols.len());
-                let mut err_out = None;
-                for sym in &args.symbols {
-                    match read_symbol_slice_from_file(
-                        &args.path,
-                        sym,
-                        args.include_leading,
-                        args.start_line,
-                        args.end_line,
-                    ) {
-                        Ok(r) => reads.push(r),
-                        Err(e) => {
-                            err_out = Some(e);
-                            break;
-                        }
-                    }
-                }
-                match err_out {
-                    Some(e) => Err(e),
-                    None => {
+                match read_symbols_from_file(
+                    &args.path,
+                    &args.symbols,
+                    args.include_leading,
+                    args.start_line,
+                    args.end_line,
+                ) {
+                    Err(e) => Err(e),
+                    Ok(reads) => {
                         let emitted: u64 = reads.iter().map(|r| r.source.len() as u64).sum();
                         stats::record(|st| {
                             st.read_calls += 1;
@@ -806,7 +855,7 @@ fn handle_tool_call(params: &Value) -> std::result::Result<Value, JsonRpcError> 
                 data: None,
             })?;
             let report = if args.reset {
-                stats::reset_default_stats()
+                before_write().and_then(|_| stats::reset_default_stats())
             } else {
                 stats::load_default_report()
             };
@@ -874,12 +923,14 @@ fn handle_tool_call(params: &Value) -> std::result::Result<Value, JsonRpcError> 
                 } else {
                     target_file
                         .parent()
+                        .filter(|p| !p.as_os_str().is_empty())
                         .map(PathBuf::from)
                         .unwrap_or_else(|| PathBuf::from("."))
                 };
                 match (args.line, args.column) {
                     (Some(ln), Some(col)) => {
                         lsp::semantic_references(&root, &target_file, ln, col, args.timeout_ms)
+                            .map(|r| r.page(args.offset, args.max_results))
                             .map(|r| serde_json::to_value(r).unwrap())
                     }
                     _ => Err(SympatchError::InvalidOperation {
@@ -916,6 +967,7 @@ fn handle_tool_call(params: &Value) -> std::result::Result<Value, JsonRpcError> 
                 } else {
                     target_file
                         .parent()
+                        .filter(|p| !p.as_os_str().is_empty())
                         .map(PathBuf::from)
                         .unwrap_or_else(|| PathBuf::from("."))
                 };
@@ -931,6 +983,7 @@ fn handle_tool_call(params: &Value) -> std::result::Result<Value, JsonRpcError> 
                         );
                         preview
                             .and_then(|p| {
+                                p.check_limit(args.max_files)?;
                                 lsp::apply_semantic_rename_preview(
                                     &p,
                                     args.dry_run,
@@ -1121,7 +1174,7 @@ fn handle_tool_call(params: &Value) -> std::result::Result<Value, JsonRpcError> 
         Ok(value) => Ok(json!({
             "content": [{
                 "type": "text",
-                "text": serde_json::to_string_pretty(&value).unwrap()
+                "text": serde_json::to_string(&value).unwrap()
             }],
             "isError": false
         })),

@@ -82,9 +82,23 @@ fn global_cache() -> &'static Mutex<CacheState> {
 
 fn estimate_outline_bytes(o: &Outline) -> usize {
     std::mem::size_of::<Outline>()
-        + o.path.len()
-        + o.symbols.len() * (std::mem::size_of::<crate::lang::Symbol>() + 96)
-        + o.syntax_errors.len() * 128
+        + o.path.capacity() * 2
+        + o.file_hash.capacity() * 2
+        + o.symbols.capacity() * std::mem::size_of::<crate::lang::Symbol>()
+        + o.symbols
+            .iter()
+            .map(|s| {
+                s.name.capacity()
+                    + s.qualified_name.capacity()
+                    + s.signature.capacity()
+                    + s.symbol_hash.capacity()
+            })
+            .sum::<usize>()
+        + o.syntax_errors.capacity() * std::mem::size_of::<crate::error::SyntaxErrorInfo>()
+        + o.syntax_errors
+            .iter()
+            .map(|s| s.kind.capacity() + s.snippet.capacity())
+            .sum::<usize>()
 }
 
 /// Content-addressed outline lookup keyed by `(BLAKE3(source), language, path_label)`.
@@ -139,6 +153,13 @@ pub fn clear_cache() {
     guard.entries.clear();
     guard.order.clear();
     guard.total_bytes = 0;
+}
+
+pub(crate) fn reset_metrics() {
+    let mut guard = global_cache().lock().unwrap_or_else(|e| e.into_inner());
+    guard.hits = 0;
+    guard.misses = 0;
+    guard.evictions = 0;
 }
 
 /// Snapshot current cache telemetry without exposing source content.

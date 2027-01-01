@@ -126,32 +126,41 @@ pub fn diff_source(
     // Match structural renames: same SymbolKind and identical non-empty body hash.
     let mut matched_removed = vec![false; removed_unmatched.len()];
     let mut matched_added = vec![false; added_unmatched.len()];
+    let index = |src: &str, syms: &[&Symbol]| {
+        let mut keys = HashMap::new();
+        for (i, sym) in syms.iter().enumerate() {
+            if let Some(body) = normalized_body_hash(src, sym) {
+                keys.entry((sym.kind as u8, body))
+                    .and_modify(|v| *v = None)
+                    .or_insert(Some(i));
+            }
+        }
+        keys
+    };
+    let old = index(before, &removed_unmatched);
+    let new = index(after, &added_unmatched);
     for (ai, sym_a) in added_unmatched.iter().enumerate() {
-        let Some(body_a) = normalized_body_hash(after, sym_a) else {
+        let Some(body) = normalized_body_hash(after, sym_a) else {
             continue;
         };
-        for (ri, sym_b) in removed_unmatched.iter().enumerate() {
-            if matched_removed[ri] || sym_b.kind != sym_a.kind {
-                continue;
-            }
-            if normalized_body_hash(before, sym_b).as_deref() == Some(body_a.as_str()) {
-                matched_removed[ri] = true;
-                matched_added[ai] = true;
-                entries.push(SymbolDiffEntry {
-                    change: SymbolChangeKind::Renamed,
-                    kind: sym_a.kind,
-                    qualified_name: sym_a.qualified_name.clone(),
-                    previous_name: Some(sym_b.qualified_name.clone()),
-                    before_lines: Some((sym_b.start_line, sym_b.end_line)),
-                    after_lines: Some((sym_a.start_line, sym_a.end_line)),
-                    before_signature: Some(sym_b.signature.clone()),
-                    after_signature: Some(sym_a.signature.clone()),
-                    signature_changed: sym_b.signature != sym_a.signature,
-                    body_changed: false,
-                    moved_lines: sym_b.start_line != sym_a.start_line,
-                });
-                break;
-            }
+        let key = (sym_a.kind as u8, body);
+        if let (Some(&Some(ri)), Some(Some(_))) = (old.get(&key), new.get(&key)) {
+            let sym_b = removed_unmatched[ri];
+            matched_removed[ri] = true;
+            matched_added[ai] = true;
+            entries.push(SymbolDiffEntry {
+                change: SymbolChangeKind::Renamed,
+                kind: sym_a.kind,
+                qualified_name: sym_a.qualified_name.clone(),
+                previous_name: Some(sym_b.qualified_name.clone()),
+                before_lines: Some((sym_b.start_line, sym_b.end_line)),
+                after_lines: Some((sym_a.start_line, sym_a.end_line)),
+                before_signature: Some(sym_b.signature.clone()),
+                after_signature: Some(sym_a.signature.clone()),
+                signature_changed: sym_b.signature != sym_a.signature,
+                body_changed: false,
+                moved_lines: sym_b.start_line != sym_a.start_line,
+            });
         }
     }
 
@@ -239,38 +248,13 @@ fn normalized_body_hash(source: &str, sym: &Symbol) -> Option<String> {
 
 pub(crate) fn extract_import_lines(source: &str, lang: Language) -> Vec<String> {
     let (_, clean) = strip_utf8_bom(source);
-    let mut out = Vec::new();
-    for line in clean.lines() {
-        if line.starts_with([' ', '\t']) {
-            continue;
-        }
-        let t = line.trim();
-        let is_imp = match lang {
-            Language::Rust => {
-                t.starts_with("use ")
-                    || t.starts_with("pub use ")
-                    || t.starts_with("pub(crate) use ")
-            }
-            Language::TypeScript | Language::Tsx | Language::JavaScript | Language::Jsx => {
-                t.starts_with("import ") || t.starts_with("export ") && t.contains(" from ")
-            }
-            Language::Python => t.starts_with("import ") || t.starts_with("from "),
-            Language::Go => t.starts_with("import "),
-            Language::C | Language::Cpp => t.starts_with("#include"),
-            Language::Java => t.starts_with("import "),
-            Language::CSharp => {
-                t.starts_with("using ") && !t.starts_with("using (") && !t.starts_with("using(")
-            }
-            Language::Php => t.starts_with("use "),
-            Language::Ruby => t.starts_with("require ") || t.starts_with("require_relative "),
-            Language::Bash => t.starts_with("source ") || t.starts_with(". "),
-            _ => false,
-        };
-        if is_imp {
-            out.push(t.to_string());
-        }
-    }
-    out
+    let Ok(tree) = crate::lang::parse_source(clean, lang, "<imports>") else {
+        return Vec::new();
+    };
+    crate::imports::declarations(tree.root_node(), clean, lang)
+        .into_iter()
+        .map(|node| clean[node.byte_range()].trim().to_owned())
+        .collect()
 }
 
 fn diff_imports(before: &str, after: &str, lang: Language) -> ImportDiff {

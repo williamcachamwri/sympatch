@@ -3,7 +3,7 @@ use std::fs::{self, File, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::thread;
 use std::time::Duration;
 
@@ -24,27 +24,50 @@ use crate::patch::{
 
 static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
-fn process_lock_table() -> &'static Mutex<HashMap<PathBuf, Arc<Mutex<()>>>> {
-    static TABLE: OnceLock<Mutex<HashMap<PathBuf, Arc<Mutex<()>>>>> = OnceLock::new();
+fn process_lock_table() -> &'static Mutex<HashMap<PathBuf, Weak<Mutex<()>>>> {
+    static TABLE: OnceLock<Mutex<HashMap<PathBuf, Weak<Mutex<()>>>>> = OnceLock::new();
     TABLE.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
 pub(crate) fn absolutize_path(path: &Path) -> PathBuf {
-    if let Ok(canon) = fs::canonicalize(path) {
-        return canon;
+    let abs = std::path::absolute(path).unwrap_or_else(|_| path.to_owned());
+    for prefix in abs.ancestors() {
+        if let Ok(mut root) = fs::canonicalize(prefix) {
+            if let Ok(rest) = abs.strip_prefix(prefix)
+                && !rest.as_os_str().is_empty()
+            {
+                root.push(rest);
+            }
+            return root;
+        }
     }
-    if path.is_absolute() {
-        return path.to_path_buf();
+    abs
+}
+
+pub(crate) fn path_key(path: &Path) -> PathBuf {
+    let p = absolutize_path(path);
+    #[cfg(windows)]
+    let p = PathBuf::from(p.to_string_lossy().to_lowercase());
+    p
+}
+
+pub(crate) fn check_target(p: &Path) -> Result<()> {
+    if p.is_symlink()
+        || p.components()
+            .any(|c| matches!(c, std::path::Component::ParentDir))
+            && !p.exists()
+    {
+        return Err(SympatchError::InvalidOperation {
+            message: format!("refusing ambiguous or symbolic link target {}", p.display()),
+        });
     }
-    std::env::current_dir()
-        .map(|cwd| cwd.join(path))
-        .unwrap_or_else(|_| path.to_path_buf())
+    Ok(())
 }
 
 /// Acquire deterministic in-process + OS-level exclusive advisory locks for `paths`,
 /// sorted by canonical path so concurrent multi-file batches cannot deadlock.
 pub(crate) fn with_path_locks<T>(paths: &[PathBuf], f: impl FnOnce() -> Result<T>) -> Result<T> {
-    let mut canonical: Vec<PathBuf> = paths.iter().map(|p| absolutize_path(p)).collect();
+    let mut canonical: Vec<PathBuf> = paths.iter().map(|p| path_key(p)).collect();
     canonical.sort();
     canonical.dedup();
 
@@ -59,13 +82,17 @@ pub(crate) fn with_path_locks<T>(paths: &[PathBuf], f: impl FnOnce() -> Result<T
         let mut table = process_lock_table()
             .lock()
             .unwrap_or_else(|e| e.into_inner());
+        table.retain(|_, m| m.strong_count() > 0);
         canonical
             .iter()
             .map(|c| {
-                table
-                    .entry(c.clone())
-                    .or_insert_with(|| Arc::new(Mutex::new(())))
-                    .clone()
+                let slot = table.entry(c.clone()).or_default();
+                if let Some(m) = slot.upgrade() {
+                    return m;
+                }
+                let m = Arc::new(Mutex::new(()));
+                *slot = Arc::downgrade(&m);
+                m
             })
             .collect()
     };
@@ -109,6 +136,11 @@ pub(crate) fn with_path_locks<T>(paths: &[PathBuf], f: impl FnOnce() -> Result<T
 /// Atomically write `content` to `target` by writing to a sibling temp file,
 /// preserving existing file permissions, syncing to disk, closing the handle, and renaming.
 pub(crate) fn atomic_write_file(target: &Path, content: &str) -> Result<()> {
+    write_file(target, content, false)
+}
+
+pub(crate) fn write_file(target: &Path, content: &str, create: bool) -> Result<()> {
+    check_target(target)?;
     let parent = target.parent().unwrap_or_else(|| Path::new("."));
     if !parent.as_os_str().is_empty() && !parent.exists() {
         fs::create_dir_all(parent).map_err(|source| SympatchError::Io {
@@ -121,17 +153,22 @@ pub(crate) fn atomic_write_file(target: &Path, content: &str) -> Result<()> {
     let seq = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
     let tmp_path = parent.join(format!(".sympatch.{pid}.{seq}.tmp"));
 
+    let mut f = OpenOptions::new()
+        .create_new(true)
+        .write(true)
+        .open(&tmp_path)
+        .map_err(|source| SympatchError::Io {
+            path: tmp_path.display().to_string(),
+            source,
+        })?;
     let write_res = (|| -> std::io::Result<()> {
-        let mut f = OpenOptions::new()
-            .create_new(true)
-            .write(true)
-            .open(&tmp_path)?;
         f.write_all(content.as_bytes())?;
         f.flush()?;
         f.sync_all()?;
         Ok(())
     })();
 
+    drop(f);
     if let Err(source) = write_res {
         let _ = fs::remove_file(&tmp_path);
         return Err(SympatchError::Io {
@@ -142,6 +179,16 @@ pub(crate) fn atomic_write_file(target: &Path, content: &str) -> Result<()> {
 
     if let Some(perms) = existing_perms {
         let _ = fs::set_permissions(&tmp_path, perms);
+    }
+
+    // Linking a synced sibling creates the destination only if it is still absent.
+    if create {
+        let result = fs::hard_link(&tmp_path, target);
+        let _ = fs::remove_file(&tmp_path);
+        return result.map_err(|source| SympatchError::Io {
+            path: target.display().to_string(),
+            source,
+        });
     }
 
     // Retry briefly on Windows in case a transient scanner/indexer holds a read handle.
@@ -276,6 +323,23 @@ pub fn read_symbol_slice_from_file(
     )
 }
 
+/// Read all requested symbols against a single file snapshot.
+pub fn read_symbols_from_file(
+    path: &Path,
+    queries: &[String],
+    include_leading: bool,
+    start: Option<usize>,
+    end: Option<usize>,
+) -> Result<Vec<SymbolReadResult>> {
+    let lang = detect_language(path)?;
+    let source = read_text_file(path)?;
+    let label = path.display().to_string();
+    queries
+        .iter()
+        .map(|q| read_symbol_slice(&source, lang, &label, q, include_leading, start, end))
+        .collect()
+}
+
 /// Read an explicit 1-indexed inclusive line range from a file on disk with `file_hash`.
 pub fn read_lines_from_file(
     path: &Path,
@@ -294,6 +358,7 @@ pub fn read_lines_from_file(
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct FilePatchRequest {
     pub path: PathBuf,
     pub ops: Vec<PatchOp>,
@@ -334,6 +399,7 @@ pub struct FilePatchResult {
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct BatchPatchRequest {
     pub files: Vec<FilePatchRequest>,
     #[serde(default)]
@@ -367,91 +433,168 @@ struct PlannedFileWrite {
     dry_run: bool,
 }
 
-/// Apply a structural patch to a single file with OS locking, symbol-level CAS auto-merge,
-/// differential Tree-sitter syntax verification, WAL journaling, and atomic file replacement.
-pub fn patch_file(req: &FilePatchRequest) -> Result<FilePatchResult> {
-    if !req.dry_run
-        && let Some(ref key) = req.idempotency_key
-        && let Some(mut cached) = history::lookup_idempotency::<FilePatchResult>(key)
-    {
-        cached.replayed_idempotent = true;
-        return Ok(cached);
+fn snapshot(p: &PlannedFileWrite) -> UndoFileSnapshot {
+    UndoFileSnapshot {
+        path: absolutize_path(&p.path),
+        before_hash: p.outcome.before_file_hash.clone(),
+        after_hash: p.outcome.after_file_hash.clone(),
+        before_content: p.original_source.clone(),
+        after_content: Some(p.outcome.patched_source.clone()),
+        existed_before: p.existed_before,
     }
+}
 
-    let paths = vec![req.path.clone()];
-    with_path_locks(&paths, || {
-        let planned = plan_file_patch(req, req.dry_run, req.allow_syntax_errors)?;
-        let mut undo_id = None;
-        let needs_write = planned.outcome.changed || !planned.existed_before;
-        if !planned.dry_run && needs_write {
-            let baseline_compiler = if req.verify_compiler {
-                Some(compiler::run_compiler_check(&planned.path, None)?)
-            } else {
-                None
-            };
-            let wal_tx = history::begin_wal_transaction(
-                vec![UndoFileSnapshot {
-                    path: absolutize_path(&planned.path),
-                    before_hash: planned.outcome.before_file_hash.clone(),
-                    after_hash: planned.outcome.after_file_hash.clone(),
-                    before_content: planned.original_source.clone(),
-                    after_content: Some(planned.outcome.patched_source.clone()),
-                    existed_before: planned.existed_before,
-                }],
-                req.idempotency_key.clone(),
-            );
-            if let Err(err) = atomic_write_file(&planned.path, &planned.outcome.patched_source) {
-                if let Some(ref tx_id) = wal_tx {
-                    history::abort_wal_transaction(tx_id, true);
-                }
-                return Err(err);
+/// All writers enter here while holding the complete target lock set.
+pub(crate) fn commit_changes(
+    files: Vec<UndoFileSnapshot>,
+    key: Option<String>,
+    verify: bool,
+) -> Result<Option<String>> {
+    if files.is_empty() {
+        return Ok(None);
+    }
+    let baseline = if verify {
+        let root = compiler::check_root(&files[0].path)?;
+        for f in &files[1..] {
+            if compiler::check_root(&f.path)? != root {
+                return Err(SympatchError::ValidationUnavailable {
+                    path: f.path.display().to_string(),
+                    reason: "verified batches must share one compiler project root".into(),
+                });
             }
-            if let Some(base_rep) = baseline_compiler {
-                let after_rep = compiler::run_compiler_check(&planned.path, None)?;
-                let cdiff = compiler::diff_compiler_diagnostics(
-                    &after_rep.tool,
-                    &base_rep.diagnostics,
-                    &after_rep.diagnostics,
-                );
-                if !cdiff.introduced_errors.is_empty() {
-                    let rb = if planned.existed_before {
-                        atomic_write_file(&planned.path, &planned.original_source)
-                    } else {
-                        fs::remove_file(&planned.path).map_err(|source| SympatchError::Io {
-                            path: planned.path.display().to_string(),
-                            source,
-                        })
-                    };
-                    let tx_label = wal_tx.clone().unwrap_or_else(|| "<no-wal>".into());
-                    if let Some(ref tx_id) = wal_tx {
-                        history::abort_wal_transaction(tx_id, rb.is_ok());
-                    }
-                    if rb.is_err() {
-                        return Err(SympatchError::RollbackFailed {
-                            tx_id: tx_label,
-                            rolled_back: Vec::new(),
-                            failed_paths: vec![planned.path.display().to_string()],
-                            reason: "compiler check failed and rollback write failed".into(),
-                        });
-                    }
-                    return Err(SympatchError::SemanticRegression {
-                        tool: cdiff.tool,
-                        diagnostics: cdiff
-                            .introduced_errors
-                            .into_iter()
-                            .map(|d| serde_json::to_value(d).unwrap())
-                            .collect(),
+        }
+        Some(compiler::verified_check(&root)?)
+    } else {
+        None
+    };
+    crate::mcp::before_write()?;
+    let tx = history::prepare(&files, key, verify)?;
+    let mut written = 0;
+    let result = (|| -> Result<()> {
+        for snap in &files {
+            if snap.existed_before {
+                let current = read_text_file(&snap.path)?;
+                if current != snap.before_content {
+                    return Err(SympatchError::StaleFile {
+                        path: snap.path.display().to_string(),
+                        expected_file_hash: snap.before_hash.clone(),
+                        actual_file_hash: hash::file_hash(&current),
+                        hint: "changed during planning, re-read".into(),
                     });
                 }
             }
-            undo_id = wal_tx.and_then(|tx_id| history::commit_wal_transaction(&tx_id));
+            write_file(
+                &snap.path,
+                snap.after_content.as_deref().expect("planned write"),
+                !snap.existed_before,
+            )?;
+            written += 1;
         }
+        if let Some(base) = baseline {
+            let after = compiler::verified_check(Path::new(&base.root))?;
+            if after.tool != base.tool || after.root != base.root {
+                return Err(SympatchError::ValidationUnavailable {
+                    path: base.root,
+                    reason: "compiler project changed during verification".into(),
+                });
+            }
+            let diff = compiler::diff_compiler_diagnostics(
+                &after.tool,
+                &base.diagnostics,
+                &after.diagnostics,
+            );
+            if !diff.introduced_errors.is_empty() {
+                return Err(SympatchError::SemanticRegression {
+                    tool: diff.tool,
+                    diagnostics: diff
+                        .introduced_errors
+                        .into_iter()
+                        .map(|v| serde_json::json!(v))
+                        .collect(),
+                });
+            }
+        }
+        Ok(())
+    })();
+    if let Err(err) = result {
+        let (mut rolled_back, mut failed_paths) = (Vec::new(), Vec::new());
+        for snap in files[..written].iter().rev() {
+            let path = &snap.path;
+            let ok = read_text_file(path).is_ok_and(|s| hash::file_hash(&s) == snap.after_hash)
+                && if snap.existed_before {
+                    atomic_write_file(path, &snap.before_content).is_ok()
+                } else {
+                    fs::remove_file(path).is_ok()
+                };
+            if ok {
+                rolled_back.push(path.display().to_string())
+            } else {
+                failed_paths.push(path.display().to_string())
+            }
+        }
+        if let Some(id) = &tx {
+            history::abort_wal_transaction(id, failed_paths.is_empty());
+        }
+        if !failed_paths.is_empty() {
+            return Err(SympatchError::RollbackFailed {
+                tx_id: tx.unwrap_or_default(),
+                rolled_back,
+                failed_paths,
+                reason: err.to_string(),
+            });
+        }
+        return Err(err);
+    }
+    tx.map(|id| history::commit_wal_transaction(&id))
+        .transpose()
+}
+
+fn request_key<T: Serialize>(
+    id: Option<&str>,
+    dry: bool,
+    req: &T,
+    paths: &mut Vec<PathBuf>,
+) -> Result<Option<(String, String)>> {
+    let Some(id) = id.filter(|_| !dry) else {
+        return Ok(None);
+    };
+    if id.trim().is_empty() || history::history_disabled() {
+        return Err(SympatchError::InvalidOperation {
+            message: "idempotency requires a non-empty key and enabled history".into(),
+        });
+    }
+    let content = serde_json::to_vec(&(req, paths.iter().map(|p| path_key(p)).collect::<Vec<_>>()))
+        .map_err(|e| SympatchError::InvalidOperation {
+            message: e.to_string(),
+        })?;
+    paths.push(history::receipt_path(id)?);
+    Ok(Some((
+        id.trim().to_string(),
+        blake3::hash(&content).to_hex().to_string(),
+    )))
+}
+
+pub fn patch_file(req: &FilePatchRequest) -> Result<FilePatchResult> {
+    check_target(&req.path)?;
+    let mut paths = vec![req.path.clone()];
+    let key = request_key(req.idempotency_key.as_deref(), req.dry_run, req, &mut paths)?;
+    with_path_locks(&paths, || {
+        if let Some(mut cached) = history::replay::<FilePatchResult>(&key)? {
+            cached.replayed_idempotent = true;
+            return Ok(cached);
+        }
+        let planned = plan_file_patch(req, req.dry_run, req.allow_syntax_errors)?;
+        let undo_id = if !planned.dry_run && (planned.outcome.changed || !planned.existed_before) {
+            commit_changes(
+                vec![snapshot(&planned)],
+                req.idempotency_key.clone(),
+                req.verify_compiler,
+            )?
+        } else {
+            None
+        };
         let result = to_file_result(planned, undo_id);
-        if !req.dry_run
-            && let Some(ref key) = req.idempotency_key
-        {
-            history::store_idempotency(key, &result);
-        }
+        history::receipt(&key, &result)?;
         Ok(result)
     })
 }
@@ -469,19 +612,17 @@ pub fn patch_batch(req: &BatchPatchRequest) -> Result<BatchPatchResult> {
         });
     }
 
-    if !req.dry_run
-        && let Some(ref key) = req.idempotency_key
-        && let Some(mut cached) = history::lookup_idempotency::<BatchPatchResult>(key)
-    {
-        cached.replayed_idempotent = true;
-        return Ok(cached);
-    }
-
     // Reject duplicate target files within the same batch so semantics are unambiguous.
     let mut seen_canon: HashSet<PathBuf> = HashSet::new();
     let mut lock_targets: Vec<PathBuf> = Vec::with_capacity(req.files.len());
     for f in &req.files {
-        let canon = absolutize_path(&f.path);
+        check_target(&f.path)?;
+        if f.idempotency_key.is_some() {
+            return Err(SympatchError::InvalidOperation {
+                message: "use one idempotency_key on the batch".into(),
+            });
+        }
+        let canon = path_key(&f.path);
         if !seen_canon.insert(canon) {
             return Err(SympatchError::InvalidOperation {
                 message: format!(
@@ -493,7 +634,17 @@ pub fn patch_batch(req: &BatchPatchRequest) -> Result<BatchPatchResult> {
         lock_targets.push(f.path.clone());
     }
 
+    let key = request_key(
+        req.idempotency_key.as_deref(),
+        req.dry_run,
+        req,
+        &mut lock_targets,
+    )?;
     with_path_locks(&lock_targets, || {
+        if let Some(mut cached) = history::replay::<BatchPatchResult>(&key)? {
+            cached.replayed_idempotent = true;
+            return Ok(cached);
+        }
         // Phase 1: Plan & verify EVERY file completely in memory.
         let mut plans: Vec<PlannedFileWrite> = Vec::with_capacity(req.files.len());
         for file_req in &req.files {
@@ -507,122 +658,12 @@ pub fn patch_batch(req: &BatchPatchRequest) -> Result<BatchPatchResult> {
         }
 
         let check_compiler = req.verify_compiler || req.files.iter().any(|f| f.verify_compiler);
-        let baseline_compiler = if check_compiler && !req.dry_run {
-            Some(compiler::run_compiler_check(&req.files[0].path, None)?)
-        } else {
-            None
-        };
-
-        // Write durable `Prepared` WAL BEFORE modifying any target file.
-        let wal_snapshots: Vec<UndoFileSnapshot> = plans
+        let snaps = plans
             .iter()
             .filter(|p| !p.dry_run && (p.outcome.changed || !p.existed_before))
-            .map(|p| UndoFileSnapshot {
-                path: absolutize_path(&p.path),
-                before_hash: p.outcome.before_file_hash.clone(),
-                after_hash: p.outcome.after_file_hash.clone(),
-                before_content: p.original_source.clone(),
-                after_content: Some(p.outcome.patched_source.clone()),
-                existed_before: p.existed_before,
-            })
+            .map(snapshot)
             .collect();
-        let wal_tx = history::begin_wal_transaction(wal_snapshots, req.idempotency_key.clone());
-
-        // Phase 2: Commit with explicit rollback error reporting (never silently swallow rollback failures).
-        let mut written_indices: Vec<usize> = Vec::new();
-        for (idx, plan) in plans.iter().enumerate() {
-            let needs_write = plan.outcome.changed || !plan.existed_before;
-            if !plan.dry_run && needs_write {
-                if let Err(err) = atomic_write_file(&plan.path, &plan.outcome.patched_source) {
-                    let mut rolled_back = Vec::new();
-                    let mut failed_paths = Vec::new();
-                    for &prev_idx in written_indices.iter().rev() {
-                        let prev = &plans[prev_idx];
-                        let rb_res = if prev.existed_before {
-                            atomic_write_file(&prev.path, &prev.original_source)
-                        } else {
-                            fs::remove_file(&prev.path).map_err(|source| SympatchError::Io {
-                                path: prev.path.display().to_string(),
-                                source,
-                            })
-                        };
-                        match rb_res {
-                            Ok(()) => rolled_back.push(prev.path.display().to_string()),
-                            Err(_) => failed_paths.push(prev.path.display().to_string()),
-                        }
-                    }
-                    let rollback_ok = failed_paths.is_empty();
-                    let tx_label = wal_tx.clone().unwrap_or_else(|| "<no-wal>".into());
-                    if let Some(ref tx_id) = wal_tx {
-                        history::abort_wal_transaction(tx_id, rollback_ok);
-                    }
-                    if !rollback_ok {
-                        return Err(SympatchError::RollbackFailed {
-                            tx_id: tx_label,
-                            rolled_back,
-                            failed_paths,
-                            reason: format!("batch commit failed ({err}) and rollback was partial"),
-                        });
-                    }
-                    return Err(err);
-                }
-                written_indices.push(idx);
-            }
-        }
-
-        if let Some(base_rep) = baseline_compiler
-            && !written_indices.is_empty()
-        {
-            let after_rep = compiler::run_compiler_check(&req.files[0].path, None)?;
-            let cdiff = compiler::diff_compiler_diagnostics(
-                &after_rep.tool,
-                &base_rep.diagnostics,
-                &after_rep.diagnostics,
-            );
-            if !cdiff.introduced_errors.is_empty() {
-                let mut rolled_back = Vec::new();
-                let mut failed_paths = Vec::new();
-                for &prev_idx in written_indices.iter().rev() {
-                    let prev = &plans[prev_idx];
-                    let rb_res = if prev.existed_before {
-                        atomic_write_file(&prev.path, &prev.original_source)
-                    } else {
-                        fs::remove_file(&prev.path).map_err(|source| SympatchError::Io {
-                            path: prev.path.display().to_string(),
-                            source,
-                        })
-                    };
-                    match rb_res {
-                        Ok(()) => rolled_back.push(prev.path.display().to_string()),
-                        Err(_) => failed_paths.push(prev.path.display().to_string()),
-                    }
-                }
-                let rollback_ok = failed_paths.is_empty();
-                let tx_label = wal_tx.clone().unwrap_or_else(|| "<no-wal>".into());
-                if let Some(ref tx_id) = wal_tx {
-                    history::abort_wal_transaction(tx_id, rollback_ok);
-                }
-                if !rollback_ok {
-                    return Err(SympatchError::RollbackFailed {
-                        tx_id: tx_label,
-                        rolled_back,
-                        failed_paths,
-                        reason: "batch compiler check failed and rollback was partial".into(),
-                    });
-                }
-                return Err(SympatchError::SemanticRegression {
-                    tool: cdiff.tool,
-                    diagnostics: cdiff
-                        .introduced_errors
-                        .into_iter()
-                        .map(|d| serde_json::to_value(d).unwrap())
-                        .collect(),
-                });
-            }
-        }
-
-        let undo_id = wal_tx.and_then(|tx_id| history::commit_wal_transaction(&tx_id));
-
+        let undo_id = commit_changes(snaps, req.idempotency_key.clone(), check_compiler)?;
         let mut files_modified = 0usize;
         let mut files_merged_concurrently = 0usize;
         let mut results = Vec::with_capacity(plans.len());
@@ -644,11 +685,7 @@ pub fn patch_batch(req: &BatchPatchRequest) -> Result<BatchPatchResult> {
             undo_id,
             results,
         };
-        if !req.dry_run
-            && let Some(ref key) = req.idempotency_key
-        {
-            history::store_idempotency(key, &batch_res);
-        }
+        history::receipt(&key, &batch_res)?;
         Ok(batch_res)
     })
 }
@@ -676,6 +713,7 @@ fn plan_file_patch(
     dry_run: bool,
     allow_syntax_errors: bool,
 ) -> Result<PlannedFileWrite> {
+    check_target(&req.path)?;
     if req.ops.is_empty() {
         return Err(SympatchError::InvalidOperation {
             message: format!("no operations provided for {}", req.path.display()),
@@ -739,10 +777,14 @@ fn plan_file_patch(
     let disk_outline = cache::index_source_cached(&disk_source, lang, &path_label)?;
 
     // Check CAS preconditions for every op BEFORE applying sequential ops.
-    let mut validated_symbols: HashSet<String> = HashSet::new();
+
     for op in &req.ops {
         // Commutative idempotent ops (such as `ensure_import`) auto-merge safely across concurrent drift.
         if op.is_commutative() {
+            continue;
+        }
+
+        if matches!(op, PatchOp::OrganizeImports | PatchOp::RemoveImport { .. }) && !file_drifted {
             continue;
         }
 
@@ -787,9 +829,7 @@ fn plan_file_patch(
             });
         }
 
-        if let Some(exp) = expected_hash
-            && validated_symbols.insert(target.to_string())
-        {
+        if let Some(exp) = expected_hash {
             let sym = resolve_symbol(&disk_outline.symbols, target).map_err(|_| {
                 SympatchError::SymbolConflict(Box::new(SymbolConflictDetails {
                     path: path_label.clone(),

@@ -2,15 +2,16 @@ param(
     [Parameter(Mandatory=$true)][string]$BinaryPath,
     [Parameter(Mandatory=$true)][string]$RepoRoot,
     [Parameter(Mandatory=$true)][string]$OutJsonPath,
-    [int]$Runs = 30
+    [ValidateRange(1, 10000)][int]$Runs = 30
 )
 
 $ErrorActionPreference = 'Stop'
 $env:SYMPATCH_DISABLE_STATS = '1'
 $env:SYMPATCH_DISABLE_HISTORY = '1'
+$OutputEncoding = [Text.UTF8Encoding]::new($false)
 
 function Compute-Stats([double[]]$samples) {
-    $sorted = $samples | Sort-Object
+    $sorted = @($samples | Sort-Object)
     $n = $sorted.Count
     $sum = 0.0
     foreach ($v in $sorted) { $sum += $v }
@@ -38,23 +39,33 @@ function Compute-Stats([double[]]$samples) {
 }
 
 function Bench-Cli([string]$name, [scriptblock]$fn, [int]$count) {
-    for ($w = 0; $w -lt 3; $w++) { & $fn | Out-Null }
+    for ($w = 0; $w -lt 3; $w++) { & $fn | Out-Null; if ($LASTEXITCODE -ne 0) { throw "CLI failed for $name" } }
     $samples = New-Object System.Collections.Generic.List[double]
     for ($i = 0; $i -lt $count; $i++) {
         $sw = [System.Diagnostics.Stopwatch]::StartNew()
-        & $fn | Out-Null
+        & $fn | Out-Null; if ($LASTEXITCODE -ne 0) { throw "CLI failed for $name" }
         $sw.Stop()
         $samples.Add($sw.Elapsed.TotalMilliseconds)
     }
     return Compute-Stats $samples.ToArray()
 }
 
-Set-Location $RepoRoot
-$binItem = Get-Item $BinaryPath
+$RepoRoot = (Resolve-Path -LiteralPath $RepoRoot).Path
+$binItem = Get-Item -LiteralPath $BinaryPath
+$BinaryPath = $binItem.FullName
+$OutJsonPath = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($OutJsonPath)
+Set-Location -LiteralPath $RepoRoot
 $version = (& $BinaryPath --version | Out-String).Trim()
 $commit = (git rev-parse HEAD | Out-String).Trim()
 
-$hookPayload = '{"toolCall":{"name":"edit_file","args":{"Path":"' + ($RepoRoot.Replace('\','\\')) + '\\src\\hash.rs","Target":"    blake3::hash(content.as_bytes()).to_hex()[..16].to_string()","Replacement":"    blake3::hash(content.as_bytes()).to_hex()[..16].to_string()"}}}'
+$hookArgs = @{Path=(Join-Path $RepoRoot 'src\hash.rs'); Target='    let digest = blake3::hash(content.as_bytes());'; Replacement='    let digest = ;'}
+$hookCall = @{toolCall=@{name='edit_file';args=$hookArgs}}
+$probe = ($hookCall | ConvertTo-Json -Depth 5 -Compress) | & $BinaryPath hook pre-tool-use | ConvertFrom-Json
+if ($LASTEXITCODE -ne 0 -or $probe.decision -ne 'deny') { throw 'Hook probe failed to catch a syntax error' }
+$hookArgs.Replacement = '    let digest = blake3::hash(content.as_bytes()); // benchmark'
+$hookPayload = $hookCall | ConvertTo-Json -Depth 5 -Compress
+$probe = $hookPayload | & $BinaryPath hook pre-tool-use | ConvertFrom-Json
+if ($LASTEXITCODE -ne 0 -or $probe.decision -ne 'allow') { throw 'Hook probe blocked a valid edit' }
 
 # 1. Cold CLI benchmarks (include OS process spawn)
 $cli = [ordered]@{
@@ -66,6 +77,54 @@ $cli = [ordered]@{
     patch_ensure_import_dry = Bench-Cli 'ensure_import_dry' { & $BinaryPath patch 'src\hash.rs' --op ensure-import --content 'use std::sync::Arc;' --dry-run --json } $Runs
     refs_src = Bench-Cli 'refs_src' { & $BinaryPath refs 'src' 'strip_utf8_bom' --json } $Runs
     rename_project_dry = Bench-Cli 'rename_project_dry' { & $BinaryPath rename-project 'src' 'strip_utf8_bom' 'strip_bom_v2' --dry-run --json } $Runs
+}
+
+# Time the real hooks with persistence enabled. PowerShell stands in for the
+# host, alternating a valid change and its inverse on a disposable copy.
+$targetDir = [IO.Path]::GetFullPath((Join-Path $RepoRoot 'target'))
+$scratch = Join-Path $targetDir ('benchmark-' + [guid]::NewGuid().ToString('N'))
+$null = [IO.Directory]::CreateDirectory($scratch)
+$env:SYMPATCH_HISTORY_DIR = Join-Path $scratch 'history'
+$env:SYMPATCH_STATS_PATH = Join-Path $scratch 'stats.json'
+$env:SYMPATCH_DISABLE_HISTORY = '0'
+$env:SYMPATCH_DISABLE_STATS = '0'
+try {
+    $file = Join-Path $scratch 'hash.rs'
+    $source = [IO.File]::ReadAllText($hookArgs.Path)
+    $modified = $source.Replace($hookArgs.Target, $hookArgs.Replacement)
+    if ($source -ceq $modified) { throw 'Missing native edit target' }
+    [IO.File]::WriteAllText($file, $source)
+    $samples = [Collections.Generic.List[double]]::new()
+    for ($i = 0; $i -lt $Runs + 3; $i++) {
+        $forward = $i % 2 -eq 0
+        $argsMap = @{Path=$file; Target=$hookArgs.Target; Replacement=$hookArgs.Replacement}
+        if (!$forward) { $argsMap.Target, $argsMap.Replacement = $argsMap.Replacement, $argsMap.Target }
+        $body = if ($forward) { $modified } else { $source }
+        $call = @{conversationId='benchmark'; cwd=$scratch; toolCall=@{id="edit-$i"; name='edit_file'; args=$argsMap}}
+        $payload = $call | ConvertTo-Json -Depth 5 -Compress
+        $sw = [Diagnostics.Stopwatch]::StartNew()
+        $before = $payload | & $BinaryPath hook pre-tool-use | ConvertFrom-Json
+        if ($LASTEXITCODE -or $before.decision -ne 'allow' -or $before.overwrite) { throw 'Unexpected edit decision' }
+        [IO.File]::WriteAllText($file, $body)
+        $after = $payload | & $BinaryPath hook post-tool-use
+        $sw.Stop()
+        if ($LASTEXITCODE -or $after -ne '{}') { throw 'Unexpected post-hook response' }
+        if ($i -ge 3) { $samples.Add($sw.Elapsed.TotalMilliseconds) }
+    }
+    $logged = Get-Content -LiteralPath $env:SYMPATCH_STATS_PATH -Raw | ConvertFrom-Json
+    $undo = & $BinaryPath undo --json | ConvertFrom-Json
+    $expected = if ($forward) { $source } else { $modified }
+    if ($LASTEXITCODE -or $logged.hook_calls -ne ($Runs + 3) -or $undo.files_restored -ne 1 -or
+        [IO.File]::ReadAllText($file) -cne $expected) {
+        throw 'Hook statistics or undo verification failed'
+    }
+    $cli.guarded_edit_with_write = Compute-Stats $samples.ToArray()
+} finally {
+    $env:SYMPATCH_DISABLE_STATS = '1'
+    $env:SYMPATCH_DISABLE_HISTORY = '1'
+    if ([IO.Path]::GetDirectoryName((Resolve-Path -LiteralPath $scratch).Path) -eq $targetDir) {
+        Remove-Item -LiteralPath $scratch -Recurse -Force
+    }
 }
 
 # 2. Warm persistent MCP stdio benchmarks + Idle & Peak RSS
@@ -87,6 +146,8 @@ function Send-Mcp([string]$reqJson) {
     $resp = $proc.StandardOutput.ReadLine()
     $sw.Stop()
     if (-not $resp) { throw "MCP EOF" }
+    $reply = $resp | ConvertFrom-Json
+    if ($reply.error -or $null -eq $reply.result -or $reply.result.isError -or $reply.id -ne ($reqJson | ConvertFrom-Json).id) { throw "MCP request failed $resp" }
     return $sw.Elapsed.TotalMilliseconds
 }
 
@@ -123,9 +184,21 @@ $proc.Refresh()
 $peakRssBytes = $proc.PeakWorkingSet64
 $postRssBytes = $proc.WorkingSet64
 $proc.StandardInput.Close()
-$proc.WaitForExit(5000) | Out-Null
+if (!$proc.WaitForExit(5000) -or $proc.ExitCode -ne 0) { throw 'MCP did not exit cleanly' }
 
-# 3. Context byte savings (exact UTF-8 bytes)
+# 3. Count raw stdout bytes before PowerShell can convert encoding or line endings.
+function Measure-OutputBytes([string]$arguments) {
+    $info = [Diagnostics.ProcessStartInfo]::new($BinaryPath, $arguments)
+    $info.WorkingDirectory = $RepoRoot
+    $info.UseShellExecute = $false
+    $info.RedirectStandardOutput = $true
+    $child = [Diagnostics.Process]::Start($info)
+    $output = [IO.MemoryStream]::new()
+    $child.StandardOutput.BaseStream.CopyTo($output)
+    $child.WaitForExit()
+    if ($child.ExitCode -ne 0 -or !$output.Length) { throw "Failed to measure $arguments" }
+    return $output.Length
+}
 $context = @()
 foreach ($spec in @(
     @{ Path='src\patch.rs'; Sym='do_ensure_import' },
@@ -134,10 +207,8 @@ foreach ($spec in @(
     @{ Path='src\merge.rs'; Sym='patch_file' }
 )) {
     $rawB = (Get-Item $spec.Path).Length
-    $oTxt = (& $BinaryPath outline $spec.Path | Out-String)
-    $rTxt = (& $BinaryPath read $spec.Path $spec.Sym | Out-String)
-    $oB = [System.Text.Encoding]::UTF8.GetByteCount($oTxt)
-    $rB = [System.Text.Encoding]::UTF8.GetByteCount($rTxt)
+    $oB = Measure-OutputBytes "outline $($spec.Path)"
+    $rB = Measure-OutputBytes "read $($spec.Path) $($spec.Sym)"
     $tot = $oB + $rB
     $context += [ordered]@{
         file = $spec.Path
@@ -154,9 +225,11 @@ $report = [ordered]@{
     captured_at_utc = (Get-Date).ToUniversalTime().ToString('o')
     version = $version
     commit = $commit
+    binary_sha256 = (Get-FileHash -LiteralPath $BinaryPath -Algorithm SHA256).Hash
+    powershell = $PSVersionTable.PSVersion.ToString()
     rustc = (rustc --version | Out-String).Trim()
-    os = (Get-CimInstance Win32_OperatingSystem | ForEach-Object { "$($_.Caption) ($($_.Version))" })
-    cpu = (Get-CimInstance Win32_Processor | Select-Object -First 1 -ExpandProperty Name)
+    os = [Environment]::OSVersion.VersionString
+    cpu = $env:PROCESSOR_IDENTIFIER
     logical_cores = [Environment]::ProcessorCount
     binary_bytes = $binItem.Length
     binary_mb = [math]::Round($binItem.Length / 1MB, 3)
@@ -171,7 +244,7 @@ $report = [ordered]@{
     cli_cold_ms = $cli
     mcp_warm_ms = $warmMcp
     context_bytes = $context
-    context_tokens_note = "NOT MEASURED with model-specific tokenizer (tiktoken not installed); byte metrics reported separately."
+    context_tokens_note = "Raw CLI stdout in UTF-8 bytes. Token counts were not measured."
 }
 
 $jsonOut = $report | ConvertTo-Json -Depth 6

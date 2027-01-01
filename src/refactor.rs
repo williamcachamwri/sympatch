@@ -6,12 +6,14 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::{Result, SympatchError, diff_syntax_diagnostics};
 use crate::hash;
-use crate::history::{self, UndoFileSnapshot};
-use crate::indent::{UTF8_BOM, detect_eol, normalize_eol, strip_utf8_bom};
+use crate::history::UndoFileSnapshot;
+#[cfg(test)]
+use crate::indent::UTF8_BOM;
+use crate::indent::{detect_eol, normalize_eol, strip_utf8_bom};
 use crate::lang::{
     ByteSpan, Language, check_syntax_errors, is_jsonc_path, is_yaml_template, parse_source,
 };
-use crate::merge::{absolutize_path, atomic_write_file, with_path_locks};
+use crate::merge::{absolutize_path, with_path_locks};
 use crate::patch::{PatchOp, PatchOptions, apply_ops_in_memory, make_unified_diff, read_symbol};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -54,6 +56,8 @@ pub fn move_symbol(
     dry_run: bool,
     allow_syntax_errors: bool,
 ) -> Result<MoveSymbolResult> {
+    crate::merge::check_target(from_path)?;
+    crate::merge::check_target(to_path)?;
     if absolutize_path(from_path) == absolutize_path(to_path) {
         return Err(SympatchError::InvalidOperation {
             message: "from_path and to_path must be different files".into(),
@@ -84,7 +88,7 @@ pub fn move_symbol(
             from_lang,
             &from_label,
             &[PatchOp::DeleteSymbol {
-                symbol: sym_read.qualified_name.clone(),
+                symbol: symbol_query.to_owned(),
                 expected_symbol_hash: Some(sym_read.symbol_hash.clone()),
             }],
             &PatchOptions {
@@ -163,32 +167,7 @@ pub fn move_symbol(
                     existed_before: to_existed,
                 },
             ];
-            let wal_tx = history::begin_wal_transaction(snaps, None);
-            if let Err(err) = atomic_write_file(from_path, &from_after) {
-                if let Some(ref tx) = wal_tx {
-                    history::abort_wal_transaction(tx, true);
-                }
-                return Err(err);
-            }
-            if let Err(err) = atomic_write_file(to_path, &to_after) {
-                let rb = atomic_write_file(from_path, &from_orig);
-                let tx_label = wal_tx.clone().unwrap_or_else(|| "<no-wal>".into());
-                if let Some(ref tx) = wal_tx {
-                    history::abort_wal_transaction(tx, rb.is_ok());
-                }
-                if rb.is_err() {
-                    return Err(SympatchError::RollbackFailed {
-                        tx_id: tx_label,
-                        rolled_back: Vec::new(),
-                        failed_paths: vec![from_label],
-                        reason: format!(
-                            "move_symbol write to '{to_label}' failed ({err}) and rollback failed"
-                        ),
-                    });
-                }
-                return Err(err);
-            }
-            undo_id = wal_tx.and_then(|tx| history::commit_wal_transaction(&tx));
+            undo_id = crate::merge::commit_changes(snaps, None, false)?;
         }
 
         Ok(MoveSymbolResult {
@@ -225,145 +204,9 @@ pub fn organize_imports_in_source(source: &str, lang: Language) -> Result<String
         });
     }
 
-    let eol = detect_eol(source);
-    let e = eol.as_str();
-    let (has_bom, clean) = strip_utf8_bom(source);
-    let trailing_nl = clean.ends_with('\n');
-
-    if lang == Language::Go {
-        return Ok(organize_go_imports(clean, has_bom, e, trailing_nl));
-    }
-
-    let lines: Vec<&str> = clean.lines().collect();
-    let mut out_lines: Vec<String> = Vec::with_capacity(lines.len());
-    let mut i = 0usize;
-    while i < lines.len() {
-        if is_single_line_sortable_import(lines[i], lang) {
-            let mut block: Vec<String> = Vec::new();
-            while i < lines.len() && is_single_line_sortable_import(lines[i], lang) {
-                block.push(lines[i].to_string());
-                i += 1;
-            }
-            let mut seen = BTreeSet::new();
-            let mut deduped: Vec<String> = Vec::with_capacity(block.len());
-            for stmt in block {
-                let norm: String = stmt.split_whitespace().collect::<Vec<_>>().join(" ");
-                if seen.insert(norm) {
-                    deduped.push(stmt);
-                }
-            }
-            deduped.sort_by_key(|s| s.trim().to_ascii_lowercase());
-            out_lines.extend(deduped);
-        } else {
-            out_lines.push(lines[i].to_string());
-            i += 1;
-        }
-    }
-
-    let mut rebuilt = String::with_capacity(source.len());
-    if has_bom {
-        rebuilt.push_str(UTF8_BOM);
-    }
-    rebuilt.push_str(&out_lines.join(e));
-    if trailing_nl && !rebuilt.ends_with('\n') {
-        rebuilt.push_str(e);
-    }
-    Ok(rebuilt)
+    crate::imports::organize(source, lang)
 }
 
-fn organize_go_imports(clean: &str, has_bom: bool, e: &str, trailing_nl: bool) -> String {
-    let lines: Vec<&str> = clean.lines().collect();
-    let mut out: Vec<String> = Vec::with_capacity(lines.len());
-    let mut i = 0usize;
-    while i < lines.len() {
-        let t = lines[i].trim();
-        if t.starts_with("import (") || t == "import(" {
-            out.push(lines[i].to_string());
-            i += 1;
-            let mut group: Vec<String> = Vec::new();
-            while i < lines.len() && lines[i].trim() != ")" {
-                let inner = lines[i].trim();
-                if inner.is_empty() {
-                    flush_go_group(&mut group, &mut out);
-                    out.push(String::new());
-                } else if inner.starts_with("//") {
-                    flush_go_group(&mut group, &mut out);
-                    out.push(lines[i].to_string());
-                } else {
-                    group.push(lines[i].to_string());
-                }
-                i += 1;
-            }
-            flush_go_group(&mut group, &mut out);
-            if i < lines.len() {
-                out.push(lines[i].to_string());
-                i += 1;
-            }
-        } else {
-            out.push(lines[i].to_string());
-            i += 1;
-        }
-    }
-    let mut rebuilt = String::with_capacity(clean.len() + 4);
-    if has_bom {
-        rebuilt.push_str(UTF8_BOM);
-    }
-    rebuilt.push_str(&out.join(e));
-    if trailing_nl && !rebuilt.ends_with('\n') {
-        rebuilt.push_str(e);
-    }
-    rebuilt
-}
-
-fn flush_go_group(group: &mut Vec<String>, out: &mut Vec<String>) {
-    if group.is_empty() {
-        return;
-    }
-    let mut seen = BTreeSet::new();
-    let mut deduped = Vec::new();
-    for g in group.drain(..) {
-        let norm: String = g.split_whitespace().collect::<Vec<_>>().join(" ");
-        if seen.insert(norm) {
-            deduped.push(g);
-        }
-    }
-    deduped.sort_by_key(|s| s.trim().to_ascii_lowercase());
-    out.extend(deduped);
-}
-
-fn is_single_line_sortable_import(line: &str, lang: Language) -> bool {
-    if line.starts_with([' ', '\t']) {
-        return false;
-    }
-    let t = line.trim();
-    match lang {
-        Language::Rust => {
-            (t.starts_with("use ") || t.starts_with("pub use ") || t.starts_with("pub(crate) use "))
-                && t.ends_with(';')
-        }
-        Language::TypeScript | Language::Tsx | Language::JavaScript | Language::Jsx => {
-            t.starts_with("import ") && !t.contains('{')
-                || (t.starts_with("import ") && t.contains('}'))
-        }
-        Language::Python => {
-            (t.starts_with("import ") || t.starts_with("from ")) && !t.contains('(')
-        }
-        Language::C | Language::Cpp => t.starts_with("#include"),
-        Language::Java => t.starts_with("import ") && t.ends_with(';'),
-        Language::CSharp => {
-            t.starts_with("using ")
-                && !t.starts_with("using (")
-                && !t.starts_with("using(")
-                && t.ends_with(';')
-        }
-        Language::Php => t.starts_with("use ") && t.ends_with(';'),
-        Language::Ruby => t.starts_with("require ") || t.starts_with("require_relative "),
-        _ => false,
-    }
-}
-
-/// Detect likely unused imported bindings via structural Tree-sitter AST identifier scanning.
-/// Explicitly skips re-exports (`pub use`), wildcards (`*`), side-effect imports, and `_`.
 pub fn detect_unused_imports(path: &Path) -> Result<UnusedImportsReport> {
     let lang = Language::from_path(path).ok_or_else(|| SympatchError::UnsupportedLanguage {
         path: path.display().to_string(),
@@ -394,19 +237,13 @@ pub fn detect_unused_imports_in_source(
 
     // 1. Collect imported bindings along with their import-statement byte spans.
     let mut bindings: Vec<(String, usize, String, ByteSpan)> = Vec::new();
-    let mut byte_pos = 0usize;
-    for (idx, raw_line) in clean.split_inclusive('\n').enumerate() {
-        let line_no = idx + 1;
+    for node in crate::imports::declarations(tree.root_node(), clean, lang) {
+        let line_no = node.start_position().row + 1;
         let line_span = ByteSpan {
-            start: byte_pos,
-            end: byte_pos + raw_line.len(),
+            start: node.start_byte(),
+            end: node.end_byte(),
         };
-        byte_pos += raw_line.len();
-
-        let line = raw_line.trim_end_matches(['\r', '\n']);
-        if line.starts_with([' ', '\t']) && lang != Language::Go {
-            continue;
-        }
+        let line = clean[node.byte_range()].trim();
         for name in extract_imported_bindings(line, lang) {
             bindings.push((name, line_no, line.trim().to_string(), line_span));
         }

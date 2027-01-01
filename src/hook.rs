@@ -121,24 +121,161 @@ impl PreToolUseOutput {
     }
 }
 
+const PATH_KEYS: &[&str] = &[
+    "Path",
+    "path",
+    "TargetFile",
+    "targetFile",
+    "target_file",
+    "FilePath",
+    "filePath",
+    "file_path",
+    "AbsolutePath",
+    "absolutePath",
+    "absolute_path",
+];
+const CONTENT_KEYS: &[&str] = &[
+    "Content",
+    "content",
+    "CodeContent",
+    "codeContent",
+    "code_content",
+];
+const EDIT_KEYS: &[&str] = &[
+    "Edits",
+    "edits",
+    "ReplacementChunks",
+    "replacementChunks",
+    "replacement_chunks",
+];
+const TARGET_KEYS: &[&str] = &[
+    "Target",
+    "target",
+    "TargetContent",
+    "targetContent",
+    "target_content",
+    "old_string",
+];
+const REPLACEMENT_KEYS: &[&str] = &[
+    "Replacement",
+    "replacement",
+    "ReplacementContent",
+    "replacementContent",
+    "replacement_content",
+    "new_string",
+];
+
+fn parse_call(payload: &Value) -> Option<HookToolCall> {
+    let mut call: HookToolCall = serde_json::from_value(payload.get("toolCall")?.clone()).ok()?;
+    if let Some(cwd) = payload["cwd"].as_str()
+        && let Some((key, path)) = get_key(&call.args, PATH_KEYS)
+        && let Some(path) = path.as_str().filter(|p| Path::new(p).is_relative())
+    {
+        call.args[key] = Value::String(Path::new(cwd).join(path).to_string_lossy().into_owned());
+    }
+    Some(call)
+}
+
+pub fn route_antigravity(input: &Value, invocation: bool) -> Value {
+    use serde_json::json;
+    if invocation {
+        if input["invocationNum"].as_u64().unwrap_or_default() != 0 {
+            return json!({});
+        }
+        let exe = std::env::current_exe().unwrap_or_else(|_| "sympatch".into());
+        let message = format!(
+            "Use SymPatch for all supported project files. Inspect with sympatch_outline / sympatch_read, edit with sympatch_patch / sympatch_batch using current hashes. Use absolute paths. If MCP is unavailable use the SymPatch CLI at {}. Never bypass via shell writes.",
+            exe.display()
+        );
+        return json!({"injectSteps":[{"systemMessage":{"systemMessage":message}}]});
+    }
+    let Some(call) = parse_call(input) else {
+        return json!({});
+    };
+    let action = match call.name.to_ascii_lowercase().as_str() {
+        "read_file" | "view_file" | "view_file_outline" | "view_code_item" | "read_file_range" => {
+            "sympatch_outline or sympatch_read (use line ranges for plain text)"
+        }
+        "edit_file"
+        | "write_file"
+        | "replace_file_content"
+        | "multi_replace_file_content"
+        | "write_to_file"
+        | "create_file"
+        | "append_file" => {
+            "sympatch_patch or sympatch_batch with fresh hashes (create_file for new files)"
+        }
+        _ => return json!({}),
+    };
+    if let Some(path) = extract_path(&call.args)
+        && Language::from_path(Path::new(path)).is_none()
+    {
+        return json!({});
+    }
+    json!({"decision":"deny","reason":format!("Use {action} with the absolute path. If MCP is unavailable, use the SymPatch CLI.")})
+}
+
+pub fn run_routing_hook(invocation: bool) -> io::Result<()> {
+    let payload = serde_json::from_reader(io::stdin().lock())?;
+    println!("{}", route_antigravity(&payload, invocation));
+    Ok(())
+}
+
+// Keep prospective native edits separate from undo and WAL until the host confirms them.
+fn pending_path(payload: &Value) -> Option<std::path::PathBuf> {
+    if history::history_disabled() {
+        return None;
+    }
+    let id = payload["toolCall"]["id"]
+        .as_str()
+        .filter(|s| !s.is_empty())?;
+    let key = serde_json::to_string(&(&payload["conversationId"], id)).ok()?;
+    Some(
+        history::default_history_dir()?
+            .join("pending")
+            .join(blake3::hash(key.as_bytes()).to_hex().as_str()),
+    )
+}
+
+pub fn run_post_tool_use_stdio() -> io::Result<()> {
+    let payload: Value = serde_json::from_reader(io::stdin().lock())?;
+    if let Some(path) = pending_path(&payload)
+        && let Ok(data) = fs::read(&path)
+        && fs::remove_file(&path).is_ok()
+        && (payload["error"].is_null() || payload["error"] == "")
+        && let Ok(snap) = serde_json::from_slice::<UndoFileSnapshot>(&data)
+        && let Some(call) = parse_call(&payload)
+        && extract_path(&call.args)
+            .is_some_and(|p| crate::merge::absolutize_path(Path::new(p)) == snap.path)
+        && fs::read_to_string(&snap.path).is_ok_and(|s| hash::file_hash(&s) == snap.after_hash)
+    {
+        history::record_transaction(vec![snap]);
+    }
+    // Preserve the host result and its native edit card.
+    println!("{{}}");
+    Ok(())
+}
+
 /// Read a PreToolUse JSON payload from stdin, record telemetry, and emit a protojson decision.
 pub fn run_pre_tool_use_stdio() -> io::Result<()> {
     let mut buf = String::new();
     io::stdin().read_to_string(&mut buf)?;
-    let parsed_tool = serde_json::from_str::<PreToolUseInput>(&buf)
-        .ok()
-        .and_then(|i| i.tool_call);
-
+    let payload: Value = serde_json::from_str(&buf).unwrap_or_default();
+    let parsed_tool = parse_call(&payload);
     let (output, metrics, undo_snapshot) = match &parsed_tool {
         Some(tc) => evaluate_tool_call_full(tc),
         None => (PreToolUseOutput::allow(), HookMetrics::default(), None),
     };
 
-    // Record CAS-protected undo snapshot for native edit_file / write_file calls allowed to run.
-    if output.decision == "allow"
-        && let Some(snap) = undo_snapshot
-    {
-        let _ = history::record_transaction(vec![snap]);
+    if let Some(path) = pending_path(&payload) {
+        let _ = fs::remove_file(&path);
+        if output.decision == "allow"
+            && let Some(snap) = undo_snapshot
+            && let Some(dir) = path.parent()
+            && fs::create_dir_all(dir).is_ok()
+        {
+            let _ = crate::merge::atomic_write_file(&path, &serde_json::to_string(&snap)?);
+        }
     }
 
     let should_record = metrics.syntax_blocked
@@ -180,10 +317,10 @@ pub fn evaluate_pre_tool_use_json(raw_json: &str) -> PreToolUseOutput {
 }
 
 pub fn evaluate_pre_tool_use_json_with_metrics(raw_json: &str) -> (PreToolUseOutput, HookMetrics) {
-    let Ok(input) = serde_json::from_str::<PreToolUseInput>(raw_json) else {
+    let Ok(input) = serde_json::from_str::<Value>(raw_json) else {
         return (PreToolUseOutput::allow(), HookMetrics::default());
     };
-    let Some(tool_call) = input.tool_call else {
+    let Some(tool_call) = parse_call(&input) else {
         return (PreToolUseOutput::allow(), HookMetrics::default());
     };
     evaluate_tool_call_with_metrics(&tool_call)
@@ -237,11 +374,9 @@ pub fn evaluate_tool_call_with_policy(
     }
 
     let args = &tool_call.args;
-    let has_edit_args = get_key(args, &["Edits", "edits"]).is_some()
-        || (get_key(args, &["Target", "target"]).is_some()
-            && get_key(args, &["Replacement", "replacement"]).is_some());
-    let has_write_args =
-        get_key(args, &["Content", "content", "CodeContent", "codeContent"]).is_some();
+    let has_edit_args = get_key(args, EDIT_KEYS).is_some()
+        || (get_key(args, TARGET_KEYS).is_some() && get_key(args, REPLACEMENT_KEYS).is_some());
+    let has_write_args = get_key(args, CONTENT_KEYS).is_some();
 
     if has_edit_args
         || matches!(
@@ -252,7 +387,12 @@ pub fn evaluate_tool_call_with_policy(
         return evaluate_edit_file(args, policy, max_file_bytes);
     }
 
-    if has_write_args || matches!(name.as_str(), "write_file" | "write_to_file") {
+    if has_write_args
+        || matches!(
+            name.as_str(),
+            "write_file" | "write_to_file" | "create_file" | "append_file"
+        )
+    {
         return evaluate_write_file(&name, args, policy, max_file_bytes);
     }
 
@@ -269,7 +409,7 @@ fn get_key<'a>(args: &'a Value, candidates: &[&'static str]) -> Option<(&'static
 }
 
 fn extract_path(args: &Value) -> Option<&str> {
-    get_key(args, &["Path", "path", "TargetFile", "targetFile"]).and_then(|(_, v)| v.as_str())
+    get_key(args, PATH_KEYS).and_then(|(_, v)| v.as_str())
 }
 
 /// Returns true if `source` exceeds the default size cap or looks like a minified single-line bundle.
@@ -294,6 +434,57 @@ pub fn is_too_large_or_minified_with_limit(source: &str, max_file_bytes: u64) ->
     bytes.len() - line_start > MAX_SINGLE_LINE_BYTES
 }
 
+type GuardResult = (PreToolUseOutput, HookMetrics, Option<UndoFileSnapshot>);
+
+fn unavailable(policy: HookPolicy, metrics: HookMetrics) -> GuardResult {
+    let decision = if policy == HookPolicy::Strict {
+        PreToolUseOutput::deny("VALIDATION_UNAVAILABLE: cannot safely simulate this file operation. Use SymPatch with a fresh file hash.".into())
+    } else {
+        PreToolUseOutput::allow()
+    };
+    (decision, metrics, None)
+}
+
+fn validate_change(
+    before: &str,
+    after: &str,
+    path: &str,
+    lang: Language,
+    policy: HookPolicy,
+    limit: u64,
+    mut metrics: HookMetrics,
+) -> Option<GuardResult> {
+    if is_too_large_or_minified_with_limit(after, limit) {
+        metrics.skipped_large = true;
+        return Some(unavailable(policy, metrics));
+    }
+    if policy == HookPolicy::Permissive {
+        return None;
+    }
+    if (lang == Language::Json && is_jsonc_path(path))
+        || (lang == Language::Yaml && is_yaml_template(after))
+        || lang == Language::Markdown
+    {
+        return (policy == HookPolicy::Strict).then(|| unavailable(policy, metrics));
+    }
+    let Ok(errors) = check_syntax_errors(after, lang, path) else {
+        return Some(unavailable(policy, metrics));
+    };
+    if !errors.is_empty() {
+        let baseline = check_syntax_errors(before, lang, path).unwrap_or_default();
+        let diff = diff_syntax_diagnostics(&baseline, &errors);
+        if !diff.introduced.is_empty() {
+            metrics.syntax_blocked = true;
+            return Some((
+                PreToolUseOutput::deny(format_syntax_deny(path, &diff.introduced)),
+                metrics,
+                None,
+            ));
+        }
+    }
+    None
+}
+
 fn evaluate_write_file(
     tool_name: &str,
     args: &Value,
@@ -302,27 +493,23 @@ fn evaluate_write_file(
 ) -> (PreToolUseOutput, HookMetrics, Option<UndoFileSnapshot>) {
     let mut metrics = HookMetrics::default();
     let Some(path_str) = extract_path(args) else {
-        return (PreToolUseOutput::allow(), metrics, None);
+        return unavailable(policy, metrics);
     };
     let path = Path::new(path_str);
     let Some(lang) = Language::from_path(path) else {
         return (PreToolUseOutput::allow(), metrics, None);
     };
 
-    if get_key(args, &["Append", "append"])
-        .and_then(|(_, v)| v.as_bool())
-        .unwrap_or(false)
-    {
-        return (PreToolUseOutput::allow(), metrics, None);
-    }
+    let append = tool_name == "append_file"
+        || get_key(args, &["Append", "append"])
+            .and_then(|(_, v)| v.as_bool())
+            .unwrap_or(false);
 
-    let Some((content_key, content_val)) =
-        get_key(args, &["Content", "content", "CodeContent", "codeContent"])
-    else {
-        return (PreToolUseOutput::allow(), metrics, None);
+    let Some((content_key, content_val)) = get_key(args, CONTENT_KEYS) else {
+        return unavailable(policy, metrics);
     };
     let Some(content) = content_val.as_str() else {
-        return (PreToolUseOutput::allow(), metrics, None);
+        return unavailable(policy, metrics);
     };
 
     if is_too_large_or_minified_with_limit(content, max_file_bytes) {
@@ -337,12 +524,14 @@ fn evaluate_write_file(
                 None,
             );
         }
-        return (PreToolUseOutput::allow(), metrics, None);
+        return unavailable(policy, metrics);
     }
 
     let mut final_content = content.to_string();
     let mut overwritten = false;
-    let existed_before = path.exists();
+    let Ok(existed_before) = path.try_exists() else {
+        return unavailable(policy, metrics);
+    };
     let mut existing_content: Option<String> = None;
     if existed_before
         && fs::metadata(path).is_ok_and(|m| m.len() <= max_file_bytes)
@@ -355,36 +544,37 @@ fn evaluate_write_file(
             metrics.healed_eol += 1;
         }
         // Preserve leading UTF-8 BOM when overwriting an existing BOM file.
-        if existing.starts_with(UTF8_BOM) && !final_content.starts_with(UTF8_BOM) {
+        if !append && existing.starts_with(UTF8_BOM) && !final_content.starts_with(UTF8_BOM) {
             final_content = format!("{UTF8_BOM}{final_content}");
             overwritten = true;
         }
         existing_content = Some(existing);
     }
 
-    // Do not falsely reject JSONC comments (`tsconfig.json`, `plugin.json`) or Helm/Jinja YAML templates.
-    let skip_syntax_check = policy == HookPolicy::Permissive
-        || (lang == Language::Json && is_jsonc_path(path_str))
-        || (lang == Language::Yaml && is_yaml_template(&final_content));
-    if !skip_syntax_check
-        && let Ok(errors) = check_syntax_errors(&final_content, lang, path_str)
-        && !errors.is_empty()
-    {
-        metrics.syntax_blocked = true;
-        return (
-            PreToolUseOutput::deny(format_syntax_deny(path_str, &errors)),
-            metrics,
-            None,
-        );
+    if existed_before && existing_content.is_none() {
+        return unavailable(policy, metrics);
+    }
+    let write_arg = final_content.clone();
+    if append && let Some(prev) = &existing_content {
+        final_content.insert_str(0, prev);
+    }
+    if let Some(result) = validate_change(
+        existing_content.as_deref().unwrap_or(""),
+        &final_content,
+        path_str,
+        lang,
+        policy,
+        max_file_bytes,
+        metrics,
+    ) {
+        return result;
     }
 
     // Build CAS undo snapshot for valid native writes (overwrites or brand-new file creations).
-    let allow_overwrite_flag = get_key(args, &["Overwrite", "overwrite"])
-        .and_then(|(_, v)| v.as_bool())
-        .unwrap_or(tool_name != "write_file");
+    // The host decides whether an overwrite is permitted. PostToolUse confirms
+    // the actual result before this candidate becomes an undo entry.
     let undo_snapshot = if existed_before {
-        if allow_overwrite_flag
-            && let Some(prev) = existing_content
+        if let Some(prev) = existing_content
             && prev != final_content
         {
             Some(UndoFileSnapshot {
@@ -411,7 +601,7 @@ fn evaluate_write_file(
 
     if overwritten {
         let mut map = Map::new();
-        map.insert(content_key.to_string(), Value::String(final_content));
+        map.insert(content_key.to_string(), Value::String(write_arg));
         return (
             PreToolUseOutput::allow_with_overwrite(map),
             metrics,
@@ -429,7 +619,7 @@ fn evaluate_edit_file(
 ) -> (PreToolUseOutput, HookMetrics, Option<UndoFileSnapshot>) {
     let mut metrics = HookMetrics::default();
     let Some(path_str) = extract_path(args) else {
-        return (PreToolUseOutput::allow(), metrics, None);
+        return unavailable(policy, metrics);
     };
     let path = Path::new(path_str);
     let Some(lang) = Language::from_path(path) else {
@@ -448,11 +638,11 @@ fn evaluate_edit_file(
                 None,
             );
         }
-        return (PreToolUseOutput::allow(), metrics, None);
+        return unavailable(policy, metrics);
     }
 
     let Ok(disk_source) = fs::read_to_string(path) else {
-        return (PreToolUseOutput::allow(), metrics, None);
+        return unavailable(policy, metrics);
     };
     if is_too_large_or_minified_with_limit(&disk_source, max_file_bytes) {
         metrics.skipped_large = true;
@@ -466,33 +656,34 @@ fn evaluate_edit_file(
                 None,
             );
         }
-        return (PreToolUseOutput::allow(), metrics, None);
+        return unavailable(policy, metrics);
     }
     let eol = detect_eol(&disk_source);
 
     struct EditItem {
+        original: Map<String, Value>,
         target_key: &'static str,
         rep_key: &'static str,
         target: String,
         replacement: String,
     }
 
-    let edits_field =
-        get_key(args, &["Edits", "edits"]).and_then(|(k, v)| Some((k, v.as_array()?)));
+    let edits_field = get_key(args, EDIT_KEYS).and_then(|(k, v)| Some((k, v.as_array()?)));
     let (batch_key, items): (Option<&'static str>, Vec<EditItem>) =
         if let Some((ek, arr)) = edits_field {
             let mut v = Vec::with_capacity(arr.len());
             for item in arr {
-                let Some((k1, tv)) = get_key(item, &["Target", "target"]) else {
-                    return (PreToolUseOutput::allow(), metrics, None);
+                let Some((k1, tv)) = get_key(item, TARGET_KEYS) else {
+                    return unavailable(policy, metrics);
                 };
-                let Some((k2, rv)) = get_key(item, &["Replacement", "replacement"]) else {
-                    return (PreToolUseOutput::allow(), metrics, None);
+                let Some((k2, rv)) = get_key(item, REPLACEMENT_KEYS) else {
+                    return unavailable(policy, metrics);
                 };
                 let (Some(t), Some(r)) = (tv.as_str(), rv.as_str()) else {
-                    return (PreToolUseOutput::allow(), metrics, None);
+                    return unavailable(policy, metrics);
                 };
                 v.push(EditItem {
+                    original: item.as_object().cloned().unwrap_or_default(),
                     target_key: k1,
                     rep_key: k2,
                     target: t.to_string(),
@@ -500,16 +691,16 @@ fn evaluate_edit_file(
                 });
             }
             (Some(ek), v)
-        } else if let (Some((tk, tv)), Some((rk, rv))) = (
-            get_key(args, &["Target", "target"]),
-            get_key(args, &["Replacement", "replacement"]),
-        ) {
+        } else if let (Some((tk, tv)), Some((rk, rv))) =
+            (get_key(args, TARGET_KEYS), get_key(args, REPLACEMENT_KEYS))
+        {
             let (Some(t), Some(r)) = (tv.as_str(), rv.as_str()) else {
-                return (PreToolUseOutput::allow(), metrics, None);
+                return unavailable(policy, metrics);
             };
             (
                 None,
                 vec![EditItem {
+                    original: Map::new(),
                     target_key: tk,
                     rep_key: rk,
                     target: t.to_string(),
@@ -517,11 +708,11 @@ fn evaluate_edit_file(
                 }],
             )
         } else {
-            return (PreToolUseOutput::allow(), metrics, None);
+            return unavailable(policy, metrics);
         };
 
     if items.is_empty() {
-        return (PreToolUseOutput::allow(), metrics, None);
+        return unavailable(policy, metrics);
     }
 
     // Reuse parsed line spans and tokens across all edits in a single `edit_file` call.
@@ -558,28 +749,22 @@ fn evaluate_edit_file(
 
     // If any edit in a multi-edit batch failed to match or overlapped, do not emit partial overwrites.
     if !all_matched {
-        return (PreToolUseOutput::allow(), HookMetrics::default(), None);
+        return unavailable(policy, HookMetrics::default());
     }
     let Some(simulated) = simulate_edit_file(&disk_source, &healed_pairs) else {
-        return (PreToolUseOutput::allow(), HookMetrics::default(), None);
+        return unavailable(policy, HookMetrics::default());
     };
 
-    // Differential syntax diagnostics: only parse baseline when `simulated` has errors,
-    // then compare by diagnostic identity so replacing Error A with Error B is caught.
-    if policy != HookPolicy::Permissive
-        && let Ok(after_errors) = check_syntax_errors(&simulated, lang, path_str)
-        && !after_errors.is_empty()
-    {
-        let before_errors = check_syntax_errors(&disk_source, lang, path_str).unwrap_or_default();
-        let diff = diff_syntax_diagnostics(&before_errors, &after_errors);
-        if !diff.introduced.is_empty() {
-            metrics.syntax_blocked = true;
-            return (
-                PreToolUseOutput::deny(format_syntax_deny(path_str, &diff.introduced)),
-                metrics,
-                None,
-            );
-        }
+    if let Some(result) = validate_change(
+        &disk_source,
+        &simulated,
+        path_str,
+        lang,
+        policy,
+        max_file_bytes,
+        metrics,
+    ) {
+        return result;
     }
 
     let undo_snapshot = if simulated != disk_source {
@@ -602,7 +787,7 @@ fn evaluate_edit_file(
                 .iter()
                 .zip(healed_pairs)
                 .map(|(item, (t, r))| {
-                    let mut m = Map::new();
+                    let mut m = item.original.clone();
                     m.insert(item.target_key.to_string(), Value::String(t));
                     m.insert(item.rep_key.to_string(), Value::String(r));
                     Value::Object(m)
@@ -726,6 +911,30 @@ fn heal_edit_pair(
 
     // 3. Unambiguous trimmed-line window match (indentation drift healing)
     if let Some(matched_slice) = find_unique_indentation_drifted_slice(cache, target) {
+        if matches!(lang, Language::Python | Language::Yaml | Language::Markdown) {
+            let mut delta = None;
+            for (a, b) in target.lines().zip(matched_slice.lines()) {
+                if a.trim().is_empty() {
+                    continue;
+                }
+                let ia = &a[..a.len() - a.trim_start().len()];
+                let ib = &b[..b.len() - b.trim_start().len()];
+                let d = ia.len() as isize - ib.len() as isize;
+                if ia.contains('\t')
+                    || ib.contains('\t')
+                    || delta.replace(d).is_some_and(|prev| prev != d)
+                {
+                    return None;
+                }
+            }
+            if lang == Language::Python
+                && [target, replacement].iter().any(|s| {
+                    s.contains('\n') && (s.contains("\"\"\"") || s.contains("\x27\x27\x27"))
+                })
+            {
+                return None;
+            }
+        }
         let indent = first_non_empty_line_indent(matched_slice);
         let healed_rep =
             format_replacement_for_slice(matched_slice, replacement, Some(indent), eol);
@@ -737,6 +946,24 @@ fn heal_edit_pair(
         return None;
     }
     let token_match = find_unique_token_stream_slice(cache, target, lang)?;
+    if lang == Language::Python {
+        // A formatter may wrap an expression inside parentheses. Never join statements.
+        for text in [token_match.slice, target] {
+            let mut depth = 0i32;
+            let mut end = 0;
+            for token in tokenize_with_spans(text, lang) {
+                if depth <= 0 && text[end..token.start].contains('\n') {
+                    return None;
+                }
+                match &text[token.start..token.end] {
+                    "(" | "[" | "{" => depth += 1,
+                    ")" | "]" | "}" => depth -= 1,
+                    _ => {}
+                }
+                end = token.end;
+            }
+        }
+    }
     let healed_rep = format_replacement_for_slice(
         token_match.slice,
         replacement,

@@ -721,9 +721,10 @@ fn cli_and_mcp_v05_hook_undo_create_replace_lines_rename_project_and_filters() {
 
     let f_new = src_dir.join("extra").join("caller.rs");
 
-    // 1. CLI hook pre-tool-use on native edit_file records undo entry in hist_dir!
+    // Only the matching PostToolUse confirmation may publish an undo entry.
     let hook_payload = json!({
         "toolCall": {
+            "id":"native-test",
             "name": "edit_file",
             "args": {
                 "Path": f_lib.to_str().unwrap(),
@@ -757,6 +758,26 @@ fn cli_and_mcp_v05_hook_undo_create_replace_lines_rename_project_and_filters() {
         orig_lib.replace("// top comment", "// updated comment"),
     )
     .unwrap();
+    assert!(
+        sympatch::history::list_entries_in(&hist_dir)
+            .unwrap()
+            .is_empty()
+    );
+    let mut post = Command::new(env!("CARGO_BIN_EXE_sympatch"))
+        .env("SYMPATCH_DISABLE_STATS", "1")
+        .env_remove("SYMPATCH_DISABLE_HISTORY")
+        .env("SYMPATCH_HISTORY_DIR", &hist_dir)
+        .args(["hook", "post-tool-use"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    post.stdin
+        .take()
+        .unwrap()
+        .write_all(hook_payload.to_string().as_bytes())
+        .unwrap();
+    assert!(post.wait().unwrap().success());
     let undo_out = Command::new(env!("CARGO_BIN_EXE_sympatch"))
         .env("SYMPATCH_DISABLE_STATS", "1")
         .env_remove("SYMPATCH_DISABLE_HISTORY")

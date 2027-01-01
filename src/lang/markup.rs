@@ -417,10 +417,25 @@ pub(super) fn collect_toml_sections(source: &str, out: &mut Vec<Symbol>) {
 }
 
 fn parse_toml_header_name(trimmed: &str) -> Option<String> {
-    let without_comment = match trimmed.find('#') {
-        Some(pos) => trimmed[..pos].trim_end(),
-        None => trimmed,
-    };
+    let mut quote = None;
+    let mut escape = false;
+    let mut without_comment = trimmed;
+    for (i, c) in trimmed.char_indices() {
+        if escape {
+            escape = false;
+            continue;
+        }
+        match quote {
+            Some('"') if c == '\\' => escape = true,
+            Some(q) if c == q => quote = None,
+            None if c == '\'' || c == '"' => quote = Some(c),
+            None if c == '#' => {
+                without_comment = trimmed[..i].trim_end();
+                break;
+            }
+            _ => {}
+        }
+    }
     if let Some(inner) = without_comment
         .strip_prefix("[[")
         .and_then(|s| s.strip_suffix("]]"))
@@ -475,44 +490,50 @@ pub(super) fn collect_yaml_sections(source: &str, out: &mut Vec<Symbol>) {
     let lines = split_line_spans(source);
     let mut keys: Vec<(usize, String)> = Vec::new();
     let mut doc_boundaries: Vec<usize> = Vec::new();
-    let mut in_block_scalar = false;
-    let mut in_double_quote = false;
-
-    for (idx, &(ls, le, _)) in lines.iter().enumerate() {
-        let line = &source[ls..le];
-        let trimmed = line.trim();
-
-        if in_double_quote {
-            if count_unescaped_double_quotes(line) % 2 == 1 {
-                in_double_quote = false;
+    // Use the parser's actual top-level key positions, never headings inferred
+    // from comments, block scalars or quoted strings.
+    use yaml_rust2::parser::{Event, Parser};
+    let mut parser = Parser::new_from_str(source);
+    let (mut depth, mut root_mapping, mut want_key) = (0_usize, false, false);
+    loop {
+        let Ok((event, mark)) = parser.next_token() else {
+            return;
+        };
+        let row = mark.line().saturating_sub(1);
+        match event {
+            Event::StreamEnd => break,
+            Event::MappingStart(..) | Event::SequenceStart(..) => {
+                if depth == 0 {
+                    root_mapping = matches!(event, Event::MappingStart(..));
+                    want_key = true;
+                } else if depth == 1 && root_mapping {
+                    if want_key {
+                        return;
+                    }
+                    want_key = true;
+                }
+                depth += 1;
             }
-            continue;
-        }
-
-        if in_block_scalar {
-            // A block scalar started at indent 0 ends on the first non-empty line at indent 0.
-            if !trimmed.is_empty() && !line.starts_with([' ', '\t']) {
-                in_block_scalar = false;
-            } else {
-                continue;
+            Event::MappingEnd | Event::SequenceEnd => depth = depth.saturating_sub(1),
+            Event::Scalar(..) | Event::Alias(..) if depth == 1 && root_mapping => {
+                if want_key {
+                    let Event::Scalar(name, ..) = event else {
+                        return;
+                    };
+                    if mark.col() != 0 || row >= lines.len() {
+                        return;
+                    }
+                    keys.push((row, name));
+                }
+                want_key = !want_key;
             }
+            _ => {}
         }
-
-        if trimmed == "---" || trimmed == "..." {
-            doc_boundaries.push(idx);
-            continue;
-        }
-        if trimmed.is_empty() || trimmed.starts_with('#') || line.starts_with([' ', '\t', '-']) {
-            continue;
-        }
-
-        if let Some((key_name, starts_block_scalar, value_rest)) = parse_yaml_top_level_key(line) {
-            keys.push((idx, key_name));
-            if starts_block_scalar {
-                in_block_scalar = true;
-            } else if count_unescaped_double_quotes(value_rest) % 2 == 1 {
-                in_double_quote = true;
-            }
+    }
+    for (i, &(a, b, _)) in lines.iter().enumerate() {
+        let text = &source[a..b];
+        if text == "---" || text == "..." || text.starts_with("--- ") || text.starts_with("... ") {
+            doc_boundaries.push(i);
         }
     }
 
@@ -591,84 +612,6 @@ pub(super) fn collect_yaml_sections(source: &str, out: &mut Vec<Symbol>) {
     }
 }
 
-fn count_unescaped_double_quotes(s: &str) -> usize {
-    let bytes = s.as_bytes();
-    let mut count = 0usize;
-    let mut i = 0usize;
-    while i < bytes.len() {
-        if bytes[i] == b'\\' && i + 1 < bytes.len() {
-            i += 2;
-            continue;
-        }
-        if bytes[i] == b'"' {
-            count += 1;
-        }
-        i += 1;
-    }
-    count
-}
-
-fn parse_yaml_top_level_key(line: &str) -> Option<(String, bool, &str)> {
-    let bytes = line.as_bytes();
-    let (key, colon_pos) = if bytes.first() == Some(&b'"') || bytes.first() == Some(&b'\'') {
-        let quote = bytes[0];
-        let mut i = 1usize;
-        while i < bytes.len() {
-            if bytes[i] == b'\\' && quote == b'"' && i + 1 < bytes.len() {
-                i += 2;
-                continue;
-            }
-            if bytes[i] == quote {
-                break;
-            }
-            i += 1;
-        }
-        if i >= bytes.len() {
-            return None;
-        }
-        let after = &line[i + 1..];
-        let trimmed_after = after.trim_start();
-        if !trimmed_after.starts_with(':') {
-            return None;
-        }
-        let colon_offset = line.len() - trimmed_after.len();
-        (line[1..i].to_string(), colon_offset)
-    } else {
-        // Find first `:` that is followed by whitespace, `#`, or EOL (avoid matching `http://`!).
-        let mut found = None;
-        for (idx, ch) in line.char_indices() {
-            if ch == ':' {
-                let next = line[idx + 1..].chars().next();
-                if matches!(next, None | Some(' ' | '\t' | '#')) {
-                    found = Some(idx);
-                    break;
-                }
-            }
-        }
-        let pos = found?;
-        let key = line[..pos].trim();
-        if key.is_empty() {
-            return None;
-        }
-        (key.to_string(), pos)
-    };
-
-    let after_colon = line[colon_pos + 1..].trim();
-    let value_no_comment = match after_colon.find(" #") {
-        Some(p) => after_colon[..p].trim(),
-        None => after_colon,
-    };
-    let starts_block = matches!(value_no_comment, "|" | "|-" | "|+" | ">" | ">-" | ">+")
-        || value_no_comment.starts_with("|2")
-        || value_no_comment.starts_with(">2");
-
-    Some((key, starts_block, after_colon))
-}
-
-// ============================================================================
-// Markdown
-// ============================================================================
-
 pub(super) fn collect_markdown_sections(source: &str, out: &mut Vec<Symbol>) {
     let lines = split_line_spans(source);
     let mut headings: Vec<(usize, usize, String)> = Vec::new(); // (line_idx, level, title)
@@ -678,6 +621,9 @@ pub(super) fn collect_markdown_sections(source: &str, out: &mut Vec<Symbol>) {
         let line = &source[ls..le];
         let trimmed = line.trim_start();
 
+        if line.len() - trimmed.len() > 3 || line.starts_with('\t') {
+            continue;
+        }
         if let Some((fch, flen)) = fence {
             let run = trimmed.bytes().take_while(|&b| b == fch).count();
             if run >= flen && trimmed[run..].trim().is_empty() {

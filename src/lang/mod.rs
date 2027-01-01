@@ -71,7 +71,7 @@ impl Language {
             "php" | "phtml" => Some(Self::Php),
             "html" | "htm" => Some(Self::Html),
             "css" => Some(Self::Css),
-            "json" => Some(Self::Json),
+            "json" | "jsonc" => Some(Self::Json),
             "toml" => Some(Self::Toml),
             "yaml" | "yml" => Some(Self::Yaml),
             "md" | "markdown" => Some(Self::Markdown),
@@ -176,7 +176,8 @@ pub fn is_jsonc_path(path_label: &str) -> bool {
     else {
         return false;
     };
-    name.starts_with("tsconfig")
+    name.ends_with(".jsonc")
+        || name.starts_with("tsconfig")
         || name.starts_with("jsconfig")
         || matches!(
             name.as_str(),
@@ -401,36 +402,85 @@ pub fn check_syntax_errors(
         Language::Markdown => Ok(Vec::new()),
         _ => {
             let tree = parse_source(clean, lang, path_label)?;
-            Ok(find_syntax_errors(&tree, clean))
+            Ok(tree_diagnostics(&tree, clean, lang, path_label))
         }
     }
+}
+
+fn tree_diagnostics(tree: &Tree, source: &str, lang: Language, path: &str) -> Vec<SyntaxErrorInfo> {
+    if lang == Language::Json {
+        if is_jsonc_path(path) {
+            return Vec::new();
+        }
+        if let Err(err) = serde_json::from_str::<serde_json::Value>(source) {
+            return vec![SyntaxErrorInfo {
+                line: err.line(),
+                column: err.column(),
+                kind: format!(
+                    "JSON_ERROR: {}",
+                    err.to_string()
+                        .split(" at line ")
+                        .next()
+                        .unwrap_or("invalid document")
+                ),
+                snippet: source
+                    .lines()
+                    .nth(err.line().saturating_sub(1))
+                    .unwrap_or("")
+                    .chars()
+                    .take(120)
+                    .collect(),
+            }];
+        }
+        return Vec::new();
+    }
+    find_syntax_errors(tree, source)
 }
 
 /// Collect all `ERROR` and `MISSING` syntax nodes from a Tree-sitter syntax tree.
 pub fn find_syntax_errors(tree: &Tree, source: &str) -> Vec<SyntaxErrorInfo> {
     let mut errors = Vec::new();
+    let lines = std::cell::OnceCell::new();
     let mut cursor = tree.walk();
     let mut visited_children = false;
 
     loop {
         let node = cursor.node();
-        if !visited_children && (node.is_error() || node.is_missing()) {
+        let empty_suite = node.kind() == "block"
+            && node.parent().is_some_and(|n| {
+                n.child_by_field_name("body") == Some(node)
+                    || n.child_by_field_name("consequence") == Some(node)
+            })
+            && *node.language() == TsLanguage::from(tree_sitter_python::LANGUAGE)
+            && node
+                .named_children(&mut node.walk())
+                .all(|n| n.kind() == "comment");
+        if !visited_children && (node.is_error() || node.is_missing() || empty_suite) {
             let pos = node.start_position();
             let line_num = pos.row + 1;
             let col_num = pos.column + 1;
-            let kind = if node.is_missing() {
+            let kind = if empty_suite {
+                "MISSING Python suite".to_owned()
+            } else if node.is_missing() {
                 format!("MISSING {}", node.kind())
             } else {
                 "ERROR".to_string()
             };
-            let snippet = source
-                .lines()
-                .nth(pos.row)
-                .unwrap_or("")
-                .trim()
+            let text = lines
+                .get_or_init(|| source.lines().collect::<Vec<_>>())
+                .get(pos.row)
+                .copied()
+                .unwrap_or("");
+            let offset = source
+                .get(node.start_byte().saturating_sub(pos.column)..node.start_byte())
+                .map_or(0, |s| s.chars().count().saturating_sub(70));
+            let snippet = text
                 .chars()
+                .skip(offset)
                 .take(120)
-                .collect();
+                .collect::<String>()
+                .trim()
+                .to_owned();
             errors.push(SyntaxErrorInfo {
                 line: line_num,
                 column: col_num,
@@ -479,7 +529,7 @@ pub fn index_source(source: &str, lang: Language, path_label: &str) -> Result<Ou
         }
         _ => {
             let tree = parse_source(clean, lang, path_label)?;
-            let errs = find_syntax_errors(&tree, clean);
+            let errs = tree_diagnostics(&tree, clean, lang, path_label);
             let mut scope: Vec<String> = Vec::new();
             match lang {
                 Language::Rust => {
@@ -577,6 +627,15 @@ pub fn index_source(source: &str, lang: Language, path_label: &str) -> Result<Ou
 
 /// Resolve a symbol query against an indexed symbol list.
 pub fn resolve_symbol<'a>(symbols: &'a [Symbol], query: &str) -> Result<&'a Symbol> {
+    if query.contains('#') {
+        let exact: Vec<_> = symbols
+            .iter()
+            .filter(|s| s.qualified_name == query)
+            .collect();
+        if !exact.is_empty() {
+            return pick_match(query, exact, None);
+        }
+    }
     let (base_query, requested_ord) = parse_ordinal_query(query);
 
     let qualified_matches: Vec<&Symbol> = symbols
@@ -768,6 +827,17 @@ pub(super) fn leading_start_byte(node: Node<'_>, source: &str, lang: Language) -
             break;
         }
 
+        let prefix =
+            &source[crate::indent::line_start_offset(source, prev.start_byte())..prev.start_byte()];
+        let txt = node_text(prev, source);
+        if !prefix.trim().is_empty()
+            || txt.starts_with("#!")
+            || (lang == Language::Python
+                && prev_row < 2
+                && (txt.contains("coding:") || txt.contains("coding=")))
+        {
+            break;
+        }
         let is_attached = match lang {
             Language::Rust => match prev.kind() {
                 "attribute_item" => true,

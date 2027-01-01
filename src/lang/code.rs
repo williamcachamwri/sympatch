@@ -511,9 +511,20 @@ pub(super) fn collect_go(node: Node<'_>, source: &str, scope: &[String], out: &m
                         };
                         let full_start = leading_start_byte(core, source, Language::Go);
                         let qname = make_qualified(scope, &name, ".");
-                        out.push(build_symbol(
-                            source, name, qname, kind, core, full_start, body,
-                        ));
+                        let mut symbol =
+                            build_symbol(source, name, qname, kind, core, full_start, body);
+                        if kind == SymbolKind::Interface
+                            && let Some(b) = body
+                            && let Some(brace) = b.children(&mut b.walk()).find(|c| c.kind() == "{")
+                        {
+                            symbol.body_span = Some(super::ByteSpan {
+                                start: brace.start_byte(),
+                                end: b.end_byte(),
+                            });
+                            symbol.signature =
+                                super::build_signature(source, core, symbol.body_span);
+                        }
+                        out.push(symbol);
                     }
                 }
             }
@@ -529,6 +540,10 @@ pub(super) fn collect_go(node: Node<'_>, source: &str, scope: &[String], out: &m
                     .filter(|c| c.kind() == spec_kind)
                     .collect();
                 if specs.len() == 1
+                    && specs[0]
+                        .children_by_field_name("name", &mut specs[0].walk())
+                        .count()
+                        == 1
                     && let Some(name_node) = specs[0].child_by_field_name("name")
                 {
                     let name = node_text(name_node, source).to_string();

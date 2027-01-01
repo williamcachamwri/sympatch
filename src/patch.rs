@@ -21,7 +21,7 @@ pub enum InsertPosition {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "op", rename_all = "snake_case")]
+#[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
 pub enum PatchOp {
     ReplaceSymbol {
         symbol: String,
@@ -99,10 +99,7 @@ impl PatchOp {
     /// Returns true when the op is idempotent and commutative across concurrent file edits
     /// (does not target a specific symbol span or require an `expected_symbol_hash`).
     pub fn is_commutative(&self) -> bool {
-        matches!(
-            self,
-            Self::EnsureImport { .. } | Self::RemoveImport { .. } | Self::OrganizeImports
-        )
+        matches!(self, Self::EnsureImport { .. })
     }
 
     /// Returns the symbol query used for concurrency CAS validation.
@@ -282,8 +279,8 @@ pub fn read_symbol_slice(
             file_hash: outline.file_hash.clone(),
             qualified_name: sym.qualified_name.clone(),
             kind: sym.kind,
-            start_line: sym.start_line,
-            end_line: sym.end_line,
+            start_line: full_start_line,
+            end_line: full_end_line,
             symbol_start_line: None,
             symbol_end_line: None,
             truncated: false,
@@ -395,6 +392,26 @@ pub fn apply_ops_in_memory(
         });
     }
 
+    if lang == Language::Python {
+        for op in ops {
+            let body = match op {
+                PatchOp::ReplaceSymbol { content, .. }
+                | PatchOp::ReplaceBody { content, .. }
+                | PatchOp::InsertInside { content, .. }
+                | PatchOp::InsertAfter { content, .. }
+                | PatchOp::InsertBefore { content, .. }
+                | PatchOp::ReplaceLines {
+                    content,
+                    auto_indent: Some(true),
+                    ..
+                } => content,
+                _ => continue,
+            };
+            if body.contains('\n') && (body.contains("\"\"\"") || body.contains(&"'".repeat(3))) {
+                return Err(SympatchError::InvalidOperation{message:"use replace_lines with auto_indent=false to preserve multiline Python literals".into()});
+            }
+        }
+    }
     let eol = detect_eol(source);
     let indent_unit = detect_indent_unit(source);
     let before_file_hash = hash::file_hash(source);
@@ -411,7 +428,11 @@ pub fn apply_ops_in_memory(
     // then compare by diagnostic identity `(kind, normalized_snippet)` so replacing Error A
     // with Error B is caught even when total count stays unchanged, while pure line shifts pass.
     if !options.allow_syntax_errors && !after_errors.is_empty() {
-        let baseline_errors = check_syntax_errors(source, lang, path_label)?;
+        let baseline_errors = if source.is_empty() {
+            vec![]
+        } else {
+            check_syntax_errors(source, lang, path_label)?
+        };
         let diff = diff_syntax_diagnostics(&baseline_errors, &after_errors);
         if !diff.introduced.is_empty() {
             return Err(SympatchError::SyntaxErrorIntroduced {
@@ -712,6 +733,11 @@ fn do_replace_body(
             ),
         })?;
 
+    if lang == Language::Json {
+        return Err(SympatchError::InvalidOperation {
+            message: "use replace_symbol for a JSON member".into(),
+        });
+    }
     let owner_indent = line_indent_at(source, sym.span.start);
     let inner_indent = format!("{owner_indent}{indent_unit}");
     let e = eol.as_str();
@@ -831,6 +857,14 @@ fn do_replace_body(
 
 fn do_insert_before(source: &str, sym: &Symbol, content: &str, eol: Eol) -> String {
     let line_start = line_start_offset(source, sym.full_span.start);
+    if !source[line_start..sym.full_span.start].trim().is_empty() {
+        let mut out = source.to_owned();
+        out.insert_str(
+            sym.full_span.start,
+            &format!("{}{}", normalize_eol(content.trim(), eol), eol.as_str()),
+        );
+        return out;
+    }
     let indent = line_indent_at(source, sym.full_span.start);
     let cleaned = trim_outer_blank_lines(content);
     let reindented = reindent_block(cleaned, indent);
@@ -982,6 +1016,14 @@ fn do_insert_inside(
         }
         BodyStyle::PythonIndent => {
             let body_line_start = line_start_offset(source, body_span.start);
+            if !source[body_line_start..body_span.start].trim().is_empty() {
+                let existing = &source[body_span.start..body_span.end];
+                let block = match position {
+                    InsertPosition::Top => format!("{cleaned}\n{existing}"),
+                    InsertPosition::Bottom => format!("{existing}\n{cleaned}"),
+                };
+                return do_replace_body(source, lang, sym, &block, eol, indent_unit);
+            }
             let existing_child_indent = if source[body_line_start..body_span.start]
                 .bytes()
                 .all(|b| b == b' ' || b == b'\t')
@@ -1117,7 +1159,7 @@ fn do_insert_inside(
     }
 }
 
-fn do_delete_symbol(source: &str, sym: &Symbol, eol: Eol) -> String {
+fn do_delete_symbol(source: &str, sym: &Symbol, _eol: Eol) -> String {
     let line_start = line_start_offset(source, sym.full_span.start);
     let only_ws_before = source[line_start..sym.full_span.start]
         .bytes()
@@ -1158,12 +1200,6 @@ fn do_delete_symbol(source: &str, sym: &Symbol, eol: Eol) -> String {
     out.push_str(&source[..del_start]);
     out.push_str(&source[del_end..]);
 
-    // Collapse accidental triple newlines around the cut point while preserving file EOL.
-    let triple = format!("{}{}{}", eol.as_str(), eol.as_str(), eol.as_str());
-    let double = format!("{}{}", eol.as_str(), eol.as_str());
-    while out.contains(&triple) {
-        out = out.replace(&triple, &double);
-    }
     out
 }
 
@@ -1293,6 +1329,11 @@ fn do_replace_signature(
     new_sig: &str,
     eol: Eol,
 ) -> Result<String> {
+    if lang == Language::Json {
+        return Err(SympatchError::InvalidOperation {
+            message: "replace_signature is not supported for JSON".into(),
+        });
+    }
     let body_span = sym
         .body_span
         .ok_or_else(|| SympatchError::InvalidOperation {
@@ -1378,103 +1419,7 @@ fn do_replace_signature(
 }
 
 fn do_remove_import(source: &str, lang: Language, raw_import: &str, eol: Eol) -> Result<String> {
-    let trimmed = trim_outer_blank_lines(raw_import).trim();
-    if trimmed.is_empty() {
-        return Err(SympatchError::InvalidOperation {
-            message: "remove_import statement must not be empty".into(),
-        });
-    }
-    if matches!(
-        lang,
-        Language::Json
-            | Language::Toml
-            | Language::Yaml
-            | Language::Markdown
-            | Language::Html
-            | Language::Css
-    ) {
-        return Err(SympatchError::InvalidOperation {
-            message: format!("remove_import is not supported for {} files", lang.as_str()),
-        });
-    }
-
-    let bom_offset = if source.starts_with(UTF8_BOM) {
-        UTF8_BOM.len()
-    } else {
-        0
-    };
-    let lines = collect_line_spans_from(source, bom_offset);
-
-    if lang == Language::Go {
-        let spec = trimmed
-            .strip_prefix("import ")
-            .map(str::trim)
-            .unwrap_or(trimmed);
-        let spec_compact = compact_ws(spec);
-        let mut i = 0usize;
-        while i < lines.len() {
-            let (ls, le, next_start) = lines[i];
-            let t = source[ls..le].trim();
-            if t.starts_with("import (") || t == "import(" {
-                let mut j = i + 1;
-                while j < lines.len() {
-                    let (jls, jle, jnext) = lines[j];
-                    let inner = source[jls..jle].trim();
-                    if inner == ")" {
-                        break;
-                    }
-                    if compact_ws(inner) == spec_compact {
-                        let mut out = String::with_capacity(source.len());
-                        out.push_str(&source[..jls]);
-                        out.push_str(&source[jnext..]);
-                        return Ok(out);
-                    }
-                    j += 1;
-                }
-                i = j + 1;
-                continue;
-            } else if let Some(rest) = t.strip_prefix("import ")
-                && compact_ws(rest.trim()) == spec_compact
-            {
-                let mut out = String::with_capacity(source.len());
-                out.push_str(&source[..ls]);
-                out.push_str(&source[next_start..]);
-                return Ok(collapse_triple_eol(out, eol));
-            }
-            i += 1;
-        }
-        return Ok(source.to_string());
-    }
-
-    let target_compact = compact_ws(trimmed);
-    let mut i = 0usize;
-    while i < lines.len() {
-        let (ls, le, _) = lines[i];
-        let line = &source[ls..le];
-        if is_import_line_start(line, lang) {
-            let end_idx = statement_end_line_index(source, &lines, i, lang);
-            let stmt_slice = &source[lines[i].0..lines[end_idx].1];
-            if compact_ws(stmt_slice) == target_compact {
-                let mut out = String::with_capacity(source.len());
-                out.push_str(&source[..lines[i].0]);
-                out.push_str(&source[lines[end_idx].2..]);
-                return Ok(collapse_triple_eol(out, eol));
-            }
-            i = end_idx + 1;
-        } else {
-            i += 1;
-        }
-    }
-    Ok(source.to_string())
-}
-
-fn collapse_triple_eol(mut out: String, eol: Eol) -> String {
-    let triple = format!("{}{}{}", eol.as_str(), eol.as_str(), eol.as_str());
-    let double = format!("{}{}", eol.as_str(), eol.as_str());
-    while out.contains(&triple) {
-        out = out.replace(&triple, &double);
-    }
-    out
+    crate::imports::edit(source, lang, raw_import, eol, true)
 }
 
 fn do_replace_lines(
@@ -1547,73 +1492,8 @@ fn do_replace_lines(
     Ok(out)
 }
 
-fn compact_ws(s: &str) -> String {
-    s.split_whitespace().collect::<Vec<_>>().join(" ")
-}
-
 fn do_ensure_import(source: &str, lang: Language, raw_import: &str, eol: Eol) -> Result<String> {
-    let trimmed = trim_outer_blank_lines(raw_import).trim();
-    if trimmed.is_empty() {
-        return Err(SympatchError::InvalidOperation {
-            message: "ensure_import statement must not be empty".into(),
-        });
-    }
-
-    if matches!(
-        lang,
-        Language::Json
-            | Language::Toml
-            | Language::Yaml
-            | Language::Markdown
-            | Language::Html
-            | Language::Css
-    ) {
-        return Err(SympatchError::InvalidOperation {
-            message: format!("ensure_import is not supported for {} files", lang.as_str()),
-        });
-    }
-
-    let e = eol.as_str();
-    let bom_offset = if source.starts_with(UTF8_BOM) {
-        UTF8_BOM.len()
-    } else {
-        0
-    };
-
-    // Special handling for Go grouped `import ( ... )` blocks and single `import "..."` lines.
-    if lang == Language::Go {
-        return do_ensure_go_import(source, bom_offset, trimmed, eol);
-    }
-
-    // Collect line spans after optional BOM.
-    let lines = collect_line_spans_from(source, bom_offset);
-
-    // 1. Idempotency check: check if statement already exists (ignoring horizontal/vertical whitespace drift).
-    let target_compact = compact_ws(trimmed);
-    if has_matching_import_statement(source, &lines, lang, &target_compact) {
-        return Ok(source.to_string());
-    }
-
-    // 2. Find insertion offset: after the last top-level import block, or after language header.
-    let (insert_at, add_trailing_blank) =
-        find_import_insert_offset(source, &lines, bom_offset, lang);
-
-    let normalized_import = normalize_eol(trimmed, eol);
-    let mut out = String::with_capacity(source.len() + normalized_import.len() + 8);
-    out.push_str(&source[..insert_at]);
-    if insert_at > bom_offset && !source[..insert_at].ends_with('\n') {
-        out.push_str(e);
-    }
-    out.push_str(&normalized_import);
-    out.push_str(e);
-    if add_trailing_blank
-        && insert_at < source.len()
-        && !source[insert_at..].starts_with(['\r', '\n'])
-    {
-        out.push_str(e);
-    }
-    out.push_str(&source[insert_at..]);
-    Ok(out)
+    crate::imports::edit(source, lang, raw_import, eol, false)
 }
 
 fn collect_line_spans_from(source: &str, start_offset: usize) -> Vec<(usize, usize, usize)> {
@@ -1637,263 +1517,6 @@ fn collect_line_spans_from(source: &str, start_offset: usize) -> Vec<(usize, usi
         lines.push((start, bytes.len(), bytes.len()));
     }
     lines
-}
-
-fn is_import_line_start(line: &str, lang: Language) -> bool {
-    if line.starts_with([' ', '\t']) {
-        return false;
-    }
-    let t = line.trim_start();
-    match lang {
-        Language::Rust => {
-            t.starts_with("use ")
-                || t.starts_with("pub use ")
-                || t.starts_with("pub(crate) use ")
-                || t.starts_with("pub(super) use ")
-        }
-        Language::TypeScript | Language::Tsx | Language::JavaScript | Language::Jsx => {
-            t.starts_with("import ") || t.starts_with("import\"") || t.starts_with("import'")
-        }
-        Language::Python => t.starts_with("import ") || t.starts_with("from "),
-        Language::C | Language::Cpp => {
-            t.starts_with("#include ") || t.starts_with("#include<") || t.starts_with("#include\"")
-        }
-        Language::Java => t.starts_with("import "),
-        Language::CSharp => {
-            t.starts_with("using ") && !t.starts_with("using (") && !t.starts_with("using(")
-        }
-        Language::Php => t.starts_with("use "),
-        Language::Ruby => t.starts_with("require ") || t.starts_with("require_relative "),
-        Language::Bash => t.starts_with("source ") || t.starts_with(". "),
-        _ => false,
-    }
-}
-
-fn statement_end_line_index(
-    source: &str,
-    lines: &[(usize, usize, usize)],
-    start_idx: usize,
-    lang: Language,
-) -> usize {
-    let mut idx = start_idx;
-    match lang {
-        Language::Rust | Language::Java | Language::CSharp | Language::Php => {
-            while idx + 1 < lines.len() {
-                let (ls, le, _) = lines[idx];
-                if source[ls..le].trim_end().ends_with(';') {
-                    break;
-                }
-                idx += 1;
-            }
-        }
-        Language::TypeScript | Language::Tsx | Language::JavaScript | Language::Jsx => {
-            let (ls0, le0, _) = lines[idx];
-            if source[ls0..le0].contains('{') && !source[ls0..le0].contains('}') {
-                while idx + 1 < lines.len() {
-                    idx += 1;
-                    let (ls, le, _) = lines[idx];
-                    if source[ls..le].contains('}') {
-                        break;
-                    }
-                }
-            }
-        }
-        Language::Python => {
-            let (ls0, le0, _) = lines[idx];
-            if source[ls0..le0].contains('(') && !source[ls0..le0].contains(')') {
-                while idx + 1 < lines.len() {
-                    idx += 1;
-                    let (ls, le, _) = lines[idx];
-                    if source[ls..le].contains(')') {
-                        break;
-                    }
-                }
-            }
-        }
-        _ => {}
-    }
-    idx
-}
-
-fn has_matching_import_statement(
-    source: &str,
-    lines: &[(usize, usize, usize)],
-    lang: Language,
-    target_compact: &str,
-) -> bool {
-    let mut i = 0usize;
-    while i < lines.len() {
-        let (ls, le, _) = lines[i];
-        let line = &source[ls..le];
-        if is_import_line_start(line, lang) {
-            let end_idx = statement_end_line_index(source, lines, i, lang);
-            let stmt_slice = &source[lines[i].0..lines[end_idx].1];
-            if compact_ws(stmt_slice) == target_compact {
-                return true;
-            }
-            i = end_idx + 1;
-        } else {
-            i += 1;
-        }
-    }
-    false
-}
-
-fn find_import_insert_offset(
-    source: &str,
-    lines: &[(usize, usize, usize)],
-    bom_offset: usize,
-    lang: Language,
-) -> (usize, bool) {
-    // 1. If any top-level imports already exist, insert immediately after the last one.
-    let mut last_import_end: Option<usize> = None;
-    let mut i = 0usize;
-    while i < lines.len() {
-        let (ls, le, _) = lines[i];
-        let line = &source[ls..le];
-        if is_import_line_start(line, lang) {
-            let end_idx = statement_end_line_index(source, lines, i, lang);
-            last_import_end = Some(lines[end_idx].2);
-            i = end_idx + 1;
-        } else {
-            i += 1;
-        }
-    }
-    if let Some(pos) = last_import_end {
-        return (pos, false);
-    }
-
-    // 2. No imports yet: insert right after the language-specific leading header.
-    let mut header_end = bom_offset;
-    let mut idx = 0usize;
-    while idx < lines.len() {
-        let (ls, le, next_start) = lines[idx];
-        let line = source[ls..le].trim();
-        if line.is_empty() {
-            header_end = next_start;
-            idx += 1;
-            continue;
-        }
-        let is_header = match lang {
-            Language::Rust => {
-                line.starts_with("//!")
-                    || line.starts_with("#![")
-                    || line.starts_with("extern crate ")
-            }
-            Language::TypeScript | Language::Tsx | Language::JavaScript | Language::Jsx => {
-                line.starts_with("\"use ") || line.starts_with("'use ") || line.starts_with("//")
-            }
-            Language::Python => {
-                line.starts_with("#!") || line.starts_with("# -*-") || line.starts_with("# coding")
-            }
-            Language::C | Language::Cpp => line == "#pragma once",
-            Language::Java => line.starts_with("package "),
-            Language::CSharp => line.starts_with("namespace ") && line.ends_with(';'),
-            Language::Php => {
-                line.starts_with("<?php")
-                    || line.starts_with("declare(")
-                    || (line.starts_with("namespace ") && line.ends_with(';'))
-            }
-            Language::Ruby => line.starts_with("# frozen_string_literal") || line.starts_with("#!"),
-            Language::Bash => line.starts_with("#!") || line.starts_with("set -"),
-            _ => false,
-        };
-        if is_header {
-            header_end = next_start;
-            idx += 1;
-        } else {
-            break;
-        }
-    }
-    (header_end, true)
-}
-
-fn do_ensure_go_import(
-    source: &str,
-    bom_offset: usize,
-    raw_import: &str,
-    eol: Eol,
-) -> Result<String> {
-    let e = eol.as_str();
-    let spec = raw_import
-        .strip_prefix("import ")
-        .map(str::trim)
-        .unwrap_or(raw_import);
-    let spec_compact = compact_ws(spec);
-    let lines = collect_line_spans_from(source, bom_offset);
-
-    // Check existing grouped `import ( ... )` block or single `import "..."` lines.
-    let mut group_close_line_start: Option<usize> = None;
-    let mut last_single_import_end: Option<usize> = None;
-    let mut package_line_end: Option<usize> = None;
-
-    let mut i = 0usize;
-    while i < lines.len() {
-        let (ls, le, next_start) = lines[i];
-        let trimmed = source[ls..le].trim();
-        if trimmed.starts_with("package ") && package_line_end.is_none() {
-            package_line_end = Some(next_start);
-        } else if trimmed.starts_with("import (") || trimmed == "import(" {
-            let mut j = i + 1;
-            while j < lines.len() {
-                let (jls, jle, _) = lines[j];
-                let inner = source[jls..jle].trim();
-                if inner == ")" {
-                    group_close_line_start = Some(jls);
-                    break;
-                }
-                if compact_ws(inner) == spec_compact {
-                    return Ok(source.to_string());
-                }
-                j += 1;
-            }
-            i = j + 1;
-            continue;
-        } else if let Some(rest) = trimmed.strip_prefix("import ") {
-            if compact_ws(rest.trim()) == spec_compact {
-                return Ok(source.to_string());
-            }
-            last_single_import_end = Some(next_start);
-        }
-        i += 1;
-    }
-
-    if let Some(close_start) = group_close_line_start {
-        let inserted = format!("\t{spec}{e}");
-        let mut out = String::with_capacity(source.len() + inserted.len());
-        out.push_str(&source[..close_start]);
-        out.push_str(&inserted);
-        out.push_str(&source[close_start..]);
-        return Ok(out);
-    }
-
-    if let Some(pos) = last_single_import_end {
-        let inserted = format!("import {spec}{e}");
-        let mut out = String::with_capacity(source.len() + inserted.len());
-        out.push_str(&source[..pos]);
-        if pos > bom_offset && !source[..pos].ends_with('\n') {
-            out.push_str(e);
-        }
-        out.push_str(&inserted);
-        out.push_str(&source[pos..]);
-        return Ok(out);
-    }
-
-    let pos = package_line_end.unwrap_or(bom_offset);
-    let mut out = String::with_capacity(source.len() + spec.len() + 16);
-    out.push_str(&source[..pos]);
-    if pos > bom_offset && !source[..pos].ends_with('\n') {
-        out.push_str(e);
-    }
-    if pos > bom_offset {
-        out.push_str(e);
-    }
-    out.push_str(&format!("import {spec}{e}"));
-    if pos < source.len() && !source[pos..].starts_with(['\r', '\n']) {
-        out.push_str(e);
-    }
-    out.push_str(&source[pos..]);
-    Ok(out)
 }
 
 #[cfg(test)]

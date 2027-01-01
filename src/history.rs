@@ -25,6 +25,7 @@ fn default_true() -> bool {
 #[serde(rename_all = "snake_case")]
 pub enum TxState {
     Prepared,
+    Verifying,
     #[default]
     Committed,
     RolledBack,
@@ -45,6 +46,10 @@ pub struct UndoFileSnapshot {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct UndoEntry {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub redo_order: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub transfer: Option<Box<UndoEntry>>,
     pub id: String,
     pub created_unix_ms: u64,
     #[serde(default)]
@@ -143,6 +148,14 @@ pub fn default_history_dir() -> Option<PathBuf> {
     Some(PathBuf::from(home).join(".sympatch").join("history"))
 }
 
+// A library linked by cargo integration tests is built without cfg(test).
+// Only the application opts into the user's default journal.
+static DEFAULT_HISTORY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub fn enable_default_history() {
+    DEFAULT_HISTORY.store(true, Ordering::Relaxed);
+}
+
 pub fn history_disabled() -> bool {
     if std::env::var("SYMPATCH_DISABLE_HISTORY")
         .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
@@ -150,7 +163,7 @@ pub fn history_disabled() -> bool {
     {
         return true;
     }
-    cfg!(test) && std::env::var_os("SYMPATCH_HISTORY_DIR").is_none()
+    !DEFAULT_HISTORY.load(Ordering::Relaxed)
 }
 
 fn next_tx_id() -> (String, u64) {
@@ -203,23 +216,63 @@ fn write_json_durable(dir: &Path, final_path: &Path, json: &str) -> Result<()> {
     Ok(())
 }
 
-/// Write a durable `Prepared` WAL entry BEFORE touching any target files on disk.
-/// Returns `Some(tx_id)` when history is enabled, or `None` when disabled.
+fn required_dir() -> Result<PathBuf> {
+    default_history_dir().ok_or_else(|| SympatchError::InvalidOperation {
+        message: "cannot determine history directory".into(),
+    })
+}
+
+fn io(p: &Path, source: std::io::Error) -> SympatchError {
+    SympatchError::Io {
+        path: p.display().to_string(),
+        source,
+    }
+}
+
+fn encode(value: &impl Serialize) -> Result<String> {
+    serde_json::to_string(value).map_err(|e| SympatchError::InvalidOperation {
+        message: e.to_string(),
+    })
+}
+
+pub(crate) fn prepare(
+    files: &[UndoFileSnapshot],
+    key: Option<String>,
+    verify: bool,
+) -> Result<Option<String>> {
+    if history_disabled() {
+        return Ok(None);
+    }
+    let dir = required_dir()?;
+    let state = if verify {
+        TxState::Verifying
+    } else {
+        TxState::Prepared
+    };
+    prepare_in(&dir, files.to_vec(), key, state, None).map(Some)
+}
+
 pub fn begin_wal_transaction(
     files: Vec<UndoFileSnapshot>,
-    idempotency_key: Option<String>,
-) -> Option<String> {
-    if files.is_empty() || history_disabled() {
-        return None;
-    }
-    let dir = default_history_dir()?;
-    begin_wal_transaction_in(&dir, files, idempotency_key).ok()
+    key: Option<String>,
+) -> Result<Option<String>> {
+    prepare(&files, key, false)
 }
 
 pub fn begin_wal_transaction_in(
     dir: &Path,
     files: Vec<UndoFileSnapshot>,
     idempotency_key: Option<String>,
+) -> Result<String> {
+    prepare_in(dir, files, idempotency_key, TxState::Prepared, None)
+}
+
+fn prepare_in(
+    dir: &Path,
+    files: Vec<UndoFileSnapshot>,
+    idempotency_key: Option<String>,
+    state: TxState,
+    transfer: Option<Box<UndoEntry>>,
 ) -> Result<String> {
     if files.is_empty() {
         return Err(SympatchError::InvalidOperation {
@@ -230,9 +283,11 @@ pub fn begin_wal_transaction_in(
     let (id, created_unix_ms) = next_tx_id();
     let checksum = compute_entry_checksum(&files);
     let entry = UndoEntry {
+        redo_order: None,
+        transfer,
         id: id.clone(),
         created_unix_ms,
-        state: TxState::Prepared,
+        state,
         idempotency_key,
         integrity_checksum: Some(checksum),
         files,
@@ -245,12 +300,16 @@ pub fn begin_wal_transaction_in(
 }
 
 /// Promote a `Prepared` WAL entry to a committed Undo journal entry and clear the WAL marker.
-pub fn commit_wal_transaction(tx_id: &str) -> Option<String> {
-    if history_disabled() {
-        return None;
-    }
-    let dir = default_history_dir()?;
-    commit_wal_transaction_in(&dir, tx_id).ok()
+pub fn commit_wal_transaction(tx_id: &str) -> Result<String> {
+    commit_wal_transaction_in(&required_dir()?, tx_id).map_err(|e| {
+        SympatchError::TransactionIncomplete {
+            tx_id: tx_id.into(),
+            state: "written".into(),
+            details: format!(
+                "files written, journal commit failed: {e}. Run recover before retrying"
+            ),
+        }
+    })
 }
 
 pub fn commit_wal_transaction_in(dir: &Path, tx_id: &str) -> Result<String> {
@@ -265,16 +324,31 @@ pub fn commit_wal_transaction_in(dir: &Path, tx_id: &str) -> Result<String> {
             state: "corrupt_wal".into(),
             details: format!("failed to decode WAL entry: {e}"),
         })?;
+    if entry.id != tx_id || !verify_entry_integrity(&entry) {
+        return Err(SympatchError::TransactionIncomplete {
+            tx_id: tx_id.into(),
+            state: "corrupt_wal".into(),
+            details: "invalid WAL identity or checksum".into(),
+        });
+    }
+    if let Some(transfer) = entry.transfer {
+        finish_transfer(dir, &transfer)?;
+        fs::remove_file(&wal_path).map_err(|e| io(&wal_path, e))?;
+        return Ok(tx_id.to_owned());
+    }
     entry.state = TxState::Committed;
     entry.integrity_checksum = Some(compute_entry_checksum(&entry.files));
     let json = serde_json::to_string(&entry).map_err(|e| SympatchError::InvalidOperation {
         message: format!("failed to serialize committed undo entry: {e}"),
     })?;
-    write_json_durable(dir, &dir.join(format!("{tx_id}.json")), &json)?;
-    let _ = fs::remove_file(&wal_path);
+    // Mark verification complete before publishing. A crash now leaves either a
+    // promotable WAL or a visible commit, never both.
+    write_json_durable(&dir.join("wal"), &wal_path, &json)?;
+    let committed = dir.join(format!("{tx_id}.json"));
+    fs::rename(&wal_path, &committed).map_err(|e| io(&committed, e))?;
     // Any new committed edit clears stale redo history so redo stays linear.
     clear_redo_in(dir);
-    prune_old_entries(dir, MAX_HISTORY_ENTRIES);
+    prune_old_entries(dir, dir);
     Ok(tx_id.to_string())
 }
 
@@ -292,7 +366,7 @@ pub fn abort_wal_transaction_in(dir: &Path, tx_id: &str, rollback_succeeded: boo
     let wal_dir = dir.join("wal");
     let wal_path = wal_dir.join(format!("{tx_id}.json"));
     if rollback_succeeded {
-        let _ = fs::remove_file(&wal_path);
+        fs::remove_file(&wal_path).map_err(|e| io(&wal_path, e))?;
         return Ok(());
     }
     if let Ok(raw) = fs::read_to_string(&wal_path)
@@ -307,7 +381,7 @@ pub fn abort_wal_transaction_in(dir: &Path, tx_id: &str, rollback_succeeded: boo
     Ok(())
 }
 
-/// Best-effort direct record of a committed transaction (used by PreToolUse hook & direct tests).
+/// Best-effort direct record of a committed transaction (used by PostToolUse and direct tests).
 pub fn record_transaction(files: Vec<UndoFileSnapshot>) -> Option<String> {
     if files.is_empty() || history_disabled() {
         return None;
@@ -325,6 +399,8 @@ pub fn record_transaction_in(dir: &Path, files: Vec<UndoFileSnapshot>) -> Result
     let (id, created_unix_ms) = next_tx_id();
     let checksum = compute_entry_checksum(&files);
     let entry = UndoEntry {
+        redo_order: None,
+        transfer: None,
         id: id.clone(),
         created_unix_ms,
         state: TxState::Committed,
@@ -332,11 +408,43 @@ pub fn record_transaction_in(dir: &Path, files: Vec<UndoFileSnapshot>) -> Result
         integrity_checksum: Some(checksum),
         files,
     };
-    let json = serde_json::to_string(&entry).unwrap_or_else(|_| "{}".into());
+    let json = encode(&entry)?;
     write_json_durable(dir, &dir.join(format!("{id}.json")), &json)?;
     clear_redo_in(dir);
-    prune_old_entries(dir, MAX_HISTORY_ENTRIES);
+    prune_old_entries(dir, dir);
     Ok(id)
+}
+
+fn journal_file(p: &Path) -> bool {
+    let Some(stem) = p.file_stem().and_then(|s| s.to_str()) else {
+        return false;
+    };
+    let mut parts = stem.split('-');
+    if p.extension().is_none_or(|s| s != "json")
+        || !(0..3).all(|_| {
+            parts
+                .next()
+                .is_some_and(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()))
+        })
+        || parts.next().is_some()
+    {
+        return false;
+    }
+    fs::read(p)
+        .ok()
+        .and_then(|s| serde_json::from_slice::<UndoEntry>(&s).ok())
+        .is_some_and(|e| e.id == stem && verify_entry_integrity(&e))
+}
+
+// Expire any legacy 0.7.3 diff files with their original journal entry.
+fn discard_entry(path: &Path, root: &Path) {
+    if fs::remove_file(path).is_ok()
+        && let Some(id) = path.file_stem()
+    {
+        let report = root.join("native-diffs").join(id);
+        let _ = fs::remove_file(report.with_extension("diff"));
+        let _ = fs::remove_file(report.with_extension("ready"));
+    }
 }
 
 fn clear_redo_in(dir: &Path) {
@@ -344,11 +452,78 @@ fn clear_redo_in(dir: &Path) {
     if let Ok(rd) = fs::read_dir(&redo_dir) {
         for entry in rd.flatten() {
             let p = entry.path();
-            if p.extension().is_some_and(|e| e == "json") {
-                let _ = fs::remove_file(p);
+            if journal_file(&p) {
+                discard_entry(&p, dir);
             }
         }
     }
+}
+
+pub(crate) fn receipt_path(key: &str) -> Result<PathBuf> {
+    Ok(required_dir()?
+        .join("idempotency")
+        .join(format!("{}.json", hash::path_lock_key(key.trim()))))
+}
+
+pub(crate) fn replay<T: DeserializeOwned>(key: &Option<(String, String)>) -> Result<Option<T>> {
+    let Some((id, fingerprint)) = key else {
+        return Ok(None);
+    };
+    let path = receipt_path(id)?;
+    match fs::read(&path) {
+        Ok(bytes) => {
+            let v: serde_json::Value =
+                serde_json::from_slice(&bytes).map_err(|e| SympatchError::InvalidOperation {
+                    message: format!("corrupt receipt: {e}"),
+                })?;
+            if v["fingerprint"].as_str() != Some(fingerprint) {
+                return Err(SympatchError::InvalidOperation {
+                    message: "idempotency_key reused with different request".into(),
+                });
+            }
+            serde_json::from_value(v["result"].clone())
+                .map(Some)
+                .map_err(|e| SympatchError::InvalidOperation {
+                    message: e.to_string(),
+                })
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            // A crash can leave a committed transaction without its receipt.
+            let dir = required_dir()?;
+            for root in [dir.join("wal"), dir.join("redo"), dir] {
+                if !root.try_exists().map_err(|e| io(&root, e))? {
+                    continue;
+                }
+                for file in fs::read_dir(&root).map_err(|e| io(&root, e))? {
+                    let p = file.map_err(|e| io(&root, e))?.path();
+                    if p.extension().is_some_and(|v| v == "json")
+                        && let Ok(bytes) = fs::read(&p)
+                        && let Ok(entry) = serde_json::from_slice::<UndoEntry>(&bytes)
+                        && entry.idempotency_key.as_deref().map(str::trim) == Some(id)
+                    {
+                        return Err(SympatchError::TransactionIncomplete {
+                            tx_id: entry.id,
+                            state: "missing_receipt".into(),
+                            details: "check history before retrying".into(),
+                        });
+                    }
+                }
+            }
+            Ok(None)
+        }
+        Err(e) => Err(io(&path, e)),
+    }
+}
+
+pub(crate) fn receipt(key: &Option<(String, String)>, result: &impl Serialize) -> Result<()> {
+    if let Some((key, fingerprint)) = key {
+        store_idempotency_in(
+            &required_dir()?,
+            key,
+            &serde_json::json!({"fingerprint":fingerprint,"result":result}),
+        )?;
+    }
+    Ok(())
 }
 
 /// Look up a previously stored idempotent receipt by caller-supplied key.
@@ -384,30 +559,42 @@ pub fn store_idempotency_in<T: Serialize>(dir: &Path, key: &str, receipt: &T) ->
         message: format!("failed to serialize idempotency receipt: {e}"),
     })?;
     write_json_durable(&idem_dir, &idem_dir.join(format!("{k}.json")), &json)?;
-    prune_old_entries(&idem_dir, MAX_IDEMPOTENCY_ENTRIES);
+    let mut paths: Vec<_> = fs::read_dir(&idem_dir)
+        .map_err(|e| io(&idem_dir, e))?
+        .flatten()
+        .map(|f| f.path())
+        .filter(|p| {
+            p.extension().is_some_and(|e| e == "json")
+                && p.file_stem().and_then(|s| s.to_str()).is_some_and(|s| {
+                    s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit()) && s != k
+                })
+        })
+        .collect();
+    paths.sort_by_cached_key(|p| fs::metadata(p).and_then(|m| m.modified()).ok());
+    for p in paths
+        .iter()
+        .take(paths.len().saturating_sub(MAX_IDEMPOTENCY_ENTRIES - 1))
+    {
+        let _ = fs::remove_file(p);
+    }
     Ok(())
 }
 
-fn prune_old_entries(dir: &Path, max_keep: usize) {
-    let Ok(rd) = fs::read_dir(dir) else {
-        return;
-    };
-    let mut paths: Vec<PathBuf> = rd
-        .filter_map(|e| e.ok().map(|de| de.path()))
-        .filter(|p| {
-            p.extension().is_some_and(|e| e == "json")
-                && p.file_name()
-                    .and_then(|n| n.to_str())
-                    .is_some_and(|n| !n.starts_with('.'))
-        })
+fn prune_old_entries(dir: &Path, root: &Path) {
+    let max_keep = MAX_HISTORY_ENTRIES;
+    let Ok(rd) = fs::read_dir(dir) else { return };
+    let mut paths: Vec<_> = rd
+        .flatten()
+        .map(|f| f.path())
+        .filter(|p| p.extension().is_some_and(|s| s == "json"))
         .collect();
     if paths.len() <= max_keep {
         return;
     }
+    paths.retain(|p| journal_file(p));
     paths.sort();
-    let to_remove = paths.len() - max_keep;
-    for p in paths.into_iter().take(to_remove) {
-        let _ = fs::remove_file(p);
+    for p in paths.iter().take(paths.len().saturating_sub(max_keep)) {
+        discard_entry(p, root);
     }
 }
 
@@ -450,7 +637,16 @@ fn list_summaries_in_subdir(dir: &Path) -> Result<Vec<UndoEntrySummary>> {
                     .is_some_and(|n| !n.starts_with('.'))
         })
         .collect();
-    paths.sort();
+    if dir.file_name().is_some_and(|s| s == "redo") {
+        paths.sort_by_cached_key(|p| {
+            fs::read(p)
+                .ok()
+                .and_then(|b| serde_json::from_slice::<UndoEntry>(&b).ok())
+                .map(|e| e.redo_order.unwrap_or(u64::MAX / 16 - e.created_unix_ms))
+        });
+    } else {
+        paths.sort();
+    }
     paths.reverse();
 
     let mut out = Vec::new();
@@ -458,6 +654,7 @@ fn list_summaries_in_subdir(dir: &Path) -> Result<Vec<UndoEntrySummary>> {
         if let Ok(raw) = fs::read_to_string(&p)
             && let Ok(entry) = serde_json::from_str::<UndoEntry>(&raw)
             && verify_entry_integrity(&entry)
+            && p.file_stem().is_some_and(|v| v == entry.id.as_str())
         {
             out.push(UndoEntrySummary {
                 id: entry.id,
@@ -495,142 +692,7 @@ pub fn undo_transaction_in(
     force: bool,
     dry_run: bool,
 ) -> Result<UndoResult> {
-    let entry_path = resolve_entry_path(dir, id)?;
-    let raw = fs::read_to_string(&entry_path).map_err(|source| SympatchError::Io {
-        path: entry_path.display().to_string(),
-        source,
-    })?;
-    let mut entry: UndoEntry =
-        serde_json::from_str(&raw).map_err(|e| SympatchError::InvalidOperation {
-            message: format!("corrupt undo entry {}: {e}", entry_path.display()),
-        })?;
-    if !verify_entry_integrity(&entry) {
-        return Err(SympatchError::TransactionIncomplete {
-            tx_id: entry.id.clone(),
-            state: "corrupt_checksum".into(),
-            details: format!(
-                "integrity checksum mismatch for undo entry {}",
-                entry_path.display()
-            ),
-        });
-    }
-
-    let lock_paths: Vec<PathBuf> = entry.files.iter().map(|f| f.path.clone()).collect();
-
-    with_path_locks(&lock_paths, || {
-        let mut current_snapshots: Vec<Option<String>> = Vec::with_capacity(entry.files.len());
-        let mut results: Vec<UndoFileResult> = Vec::with_capacity(entry.files.len());
-
-        for snap in &entry.files {
-            let disk_opt = match fs::read_to_string(&snap.path) {
-                Ok(s) => Some(s),
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound && force => None,
-                Err(source) => {
-                    return Err(SympatchError::Io {
-                        path: snap.path.display().to_string(),
-                        source,
-                    });
-                }
-            };
-            if let Some(ref disk) = disk_opt {
-                let disk_hash = hash::file_hash(disk);
-                if !force && disk_hash != snap.after_hash {
-                    return Err(SympatchError::StaleFile {
-                        path: snap.path.display().to_string(),
-                        expected_file_hash: snap.after_hash.clone(),
-                        actual_file_hash: disk_hash,
-                        hint: "file was modified after this transaction; pass force=true to undo anyway"
-                            .into(),
-                    });
-                }
-            }
-            let diff = make_unified_diff(
-                disk_opt.as_deref().unwrap_or(""),
-                if snap.existed_before {
-                    &snap.before_content
-                } else {
-                    ""
-                },
-                &snap.path.display().to_string(),
-            );
-            results.push(UndoFileResult {
-                path: snap.path.display().to_string(),
-                restored_hash: snap.before_hash.clone(),
-                deleted: !snap.existed_before,
-                diff,
-            });
-            current_snapshots.push(disk_opt);
-        }
-
-        if !dry_run {
-            let mut restored_indices: Vec<usize> = Vec::new();
-            for (idx, snap) in entry.files.iter().enumerate() {
-                let step_res: Result<()> = if snap.existed_before {
-                    atomic_write_file(&snap.path, &snap.before_content)
-                } else if snap.path.exists() {
-                    fs::remove_file(&snap.path).map_err(|source| SympatchError::Io {
-                        path: snap.path.display().to_string(),
-                        source,
-                    })
-                } else {
-                    Ok(())
-                };
-
-                if let Err(err) = step_res {
-                    let mut rolled_back = Vec::new();
-                    let mut failed_paths = Vec::new();
-                    for &prev in restored_indices.iter().rev() {
-                        if let Some(ref prev_disk) = current_snapshots[prev] {
-                            match atomic_write_file(&entry.files[prev].path, prev_disk) {
-                                Ok(()) => {
-                                    rolled_back.push(entry.files[prev].path.display().to_string())
-                                }
-                                Err(_) => {
-                                    failed_paths.push(entry.files[prev].path.display().to_string())
-                                }
-                            }
-                        }
-                    }
-                    if !failed_paths.is_empty() {
-                        return Err(SympatchError::RollbackFailed {
-                            tx_id: entry.id.clone(),
-                            rolled_back,
-                            failed_paths,
-                            reason: format!("undo step failed ({err}) and rollback was incomplete"),
-                        });
-                    }
-                    return Err(err);
-                }
-                restored_indices.push(idx);
-            }
-
-            // Capture current post-patch content into redo entry before removing from undo journal.
-            for (snap, cur) in entry.files.iter_mut().zip(current_snapshots) {
-                if snap.after_content.is_none() {
-                    snap.after_content = cur;
-                }
-            }
-            entry.state = TxState::RolledBack;
-            entry.integrity_checksum = Some(compute_entry_checksum(&entry.files));
-            let redo_dir = dir.join("redo");
-            if let Ok(redo_json) = serde_json::to_string(&entry) {
-                let _ = write_json_durable(
-                    &redo_dir,
-                    &redo_dir.join(format!("{}.json", entry.id)),
-                    &redo_json,
-                );
-                prune_old_entries(&redo_dir, MAX_HISTORY_ENTRIES);
-            }
-            let _ = fs::remove_file(&entry_path);
-        }
-
-        Ok(UndoResult {
-            entry_id: entry.id,
-            dry_run,
-            files_restored: if dry_run { 0 } else { entry.files.len() },
-            results,
-        })
-    })
+    exchange(dir, id, force, dry_run, false)
 }
 
 pub fn redo_transaction(id: Option<&str>, force: bool, dry_run: bool) -> Result<UndoResult> {
@@ -647,154 +709,217 @@ pub fn redo_transaction_in(
     force: bool,
     dry_run: bool,
 ) -> Result<UndoResult> {
-    let redo_dir = dir.join("redo");
-    let entry_path = resolve_entry_path(&redo_dir, id)?;
-    let raw = fs::read_to_string(&entry_path).map_err(|source| SympatchError::Io {
-        path: entry_path.display().to_string(),
-        source,
-    })?;
-    let mut entry: UndoEntry =
-        serde_json::from_str(&raw).map_err(|e| SympatchError::InvalidOperation {
-            message: format!("corrupt redo entry {}: {e}", entry_path.display()),
-        })?;
-    if !verify_entry_integrity(&entry) {
-        return Err(SympatchError::TransactionIncomplete {
-            tx_id: entry.id.clone(),
-            state: "corrupt_checksum".into(),
-            details: format!(
-                "integrity checksum mismatch for redo entry {}",
-                entry_path.display()
-            ),
+    exchange(dir, id, force, dry_run, true)
+}
+
+fn finish_transfer(dir: &Path, entry: &UndoEntry) -> Result<()> {
+    if !verify_entry_integrity(entry)
+        || entry.id.contains(['/', '\\', ':'])
+        || entry.id.contains("..")
+    {
+        return Err(SympatchError::InvalidOperation {
+            message: "invalid journal transfer".into(),
         });
     }
+    let redo = dir.join("redo");
+    let (src, dest) = if entry.state == TxState::RolledBack {
+        (dir, redo.as_path())
+    } else {
+        (redo.as_path(), dir)
+    };
+    let name = format!("{}.json", entry.id);
+    write_json_durable(dest, &dest.join(&name), &encode(entry)?)?;
+    let origin = src.join(name);
+    if let Err(e) = fs::remove_file(&origin)
+        && e.kind() != std::io::ErrorKind::NotFound
+    {
+        return Err(io(&origin, e));
+    }
+    prune_old_entries(dest, dir);
+    Ok(())
+}
 
-    let lock_paths: Vec<PathBuf> = entry.files.iter().map(|f| f.path.clone()).collect();
-    with_path_locks(&lock_paths, || {
-        let mut current_snapshots: Vec<Option<String>> = Vec::with_capacity(entry.files.len());
-        let mut results: Vec<UndoFileResult> = Vec::with_capacity(entry.files.len());
-
-        for snap in &entry.files {
-            let Some(ref target_after) = snap.after_content else {
-                return Err(SympatchError::InvalidOperation {
-                    message: format!(
-                        "redo entry '{}' lacks after_content for {}",
-                        entry.id,
-                        snap.path.display()
-                    ),
-                });
-            };
-            let disk_opt = if snap.path.exists() {
-                Some(
-                    fs::read_to_string(&snap.path).map_err(|source| SympatchError::Io {
-                        path: snap.path.display().to_string(),
-                        source,
-                    })?,
-                )
+fn contents(p: &Path) -> Result<Option<String>> {
+    crate::merge::check_target(p)?;
+    match fs::read_to_string(p) {
+        Ok(s) => Ok(Some(s)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(io(p, e)),
+    }
+}
+fn restore(p: &Path, target: Option<&str>, create: bool) -> Result<()> {
+    match target {
+        Some(text) => crate::merge::write_file(p, text, create),
+        None => {
+            if create {
+                Ok(())
             } else {
-                None
-            };
-
-            if !force {
-                if snap.existed_before {
-                    let Some(ref disk) = disk_opt else {
-                        return Err(SympatchError::StaleFile {
-                            path: snap.path.display().to_string(),
-                            expected_file_hash: snap.before_hash.clone(),
-                            actual_file_hash: "<missing>".into(),
-                            hint: "file was deleted since undo; pass force=true to redo anyway"
-                                .into(),
-                        });
-                    };
-                    let disk_hash = hash::file_hash(disk);
-                    if disk_hash != snap.before_hash {
-                        return Err(SympatchError::StaleFile {
-                            path: snap.path.display().to_string(),
-                            expected_file_hash: snap.before_hash.clone(),
-                            actual_file_hash: disk_hash,
-                            hint: "file was modified since undo; pass force=true to redo anyway"
-                                .into(),
-                        });
-                    }
-                } else if let Some(ref disk) = disk_opt {
-                    return Err(SympatchError::StaleFile {
-                        path: snap.path.display().to_string(),
-                        expected_file_hash: "<absent>".into(),
-                        actual_file_hash: hash::file_hash(disk),
-                        hint:
-                            "file was recreated externally since undo; pass force=true to overwrite"
-                                .into(),
-                    });
-                }
+                fs::remove_file(p).map_err(|e| io(p, e))
             }
-
+        }
+    }
+}
+fn exchange(
+    dir: &Path,
+    id: Option<&str>,
+    force: bool,
+    dry_run: bool,
+    redo: bool,
+) -> Result<UndoResult> {
+    let redo_dir = dir.join("redo");
+    let src = if redo { redo_dir.as_path() } else { dir };
+    let selected = if id.is_none() {
+        list_summaries_in_subdir(src)?
+            .into_iter()
+            .next()
+            .map(|e| e.id)
+    } else {
+        None
+    };
+    let entry_path = resolve_entry_path(src, id.or(selected.as_deref()))?;
+    let raw = fs::read(&entry_path).map_err(|e| io(&entry_path, e))?;
+    let mut entry: UndoEntry =
+        serde_json::from_slice(&raw).map_err(|e| SympatchError::InvalidOperation {
+            message: e.to_string(),
+        })?;
+    if !verify_entry_integrity(&entry)
+        || entry_path
+            .file_stem()
+            .is_none_or(|v| v != entry.id.as_str())
+    {
+        return Err(SympatchError::TransactionIncomplete {
+            tx_id: entry.id,
+            state: "corrupt_checksum".into(),
+            details: "journal identity or integrity mismatch".into(),
+        });
+    }
+    let locks: Vec<_> = entry.files.iter().map(|f| f.path.clone()).collect();
+    with_path_locks(&locks, || {
+        if fs::read(&entry_path).map_err(|e| io(&entry_path, e))? != raw {
+            return Err(SympatchError::InvalidOperation {
+                message: "journal changed while waiting".into(),
+            });
+        }
+        let mut changes = Vec::new();
+        let mut results = Vec::new();
+        for snap in &mut entry.files {
+            let disk = contents(&snap.path)?;
+            let actual = disk.as_deref().map(hash::file_hash);
+            let expected = if redo {
+                snap.existed_before.then_some(&snap.before_hash)
+            } else {
+                Some(&snap.after_hash)
+            };
+            if !force && actual.as_ref() != expected {
+                return Err(SympatchError::StaleFile {
+                    path: snap.path.display().to_string(),
+                    expected_file_hash: expected.cloned().unwrap_or_else(|| "<absent>".into()),
+                    actual_file_hash: actual.unwrap_or_else(|| "<missing>".into()),
+                    hint: "read current contents before forcing undo/redo".into(),
+                });
+            }
+            if !redo && snap.after_content.is_none() {
+                snap.after_content = disk.clone()
+            }
+            let target =
+                if redo {
+                    Some(snap.after_content.clone().ok_or_else(|| {
+                        SympatchError::InvalidOperation {
+                            message: "missing redo contents".into(),
+                        }
+                    })?)
+                } else {
+                    snap.existed_before.then(|| snap.before_content.clone())
+                };
+            let path = snap.path.display().to_string();
             let diff = make_unified_diff(
-                disk_opt.as_deref().unwrap_or(""),
-                target_after,
-                &snap.path.display().to_string(),
+                disk.as_deref().unwrap_or(""),
+                target.as_deref().unwrap_or(""),
+                &path,
             );
+            let restored_hash = hash::file_hash(target.as_deref().unwrap_or(""));
             results.push(UndoFileResult {
-                path: snap.path.display().to_string(),
-                restored_hash: snap.after_hash.clone(),
-                deleted: false,
+                path,
+                restored_hash: restored_hash.clone(),
+                deleted: target.is_none(),
                 diff,
             });
-            current_snapshots.push(disk_opt);
+            if disk != target {
+                changes.push(UndoFileSnapshot {
+                    path: snap.path.clone(),
+                    before_hash: actual.unwrap_or_else(|| hash::file_hash("")),
+                    after_hash: restored_hash,
+                    existed_before: disk.is_some(),
+                    before_content: disk.unwrap_or_default(),
+                    after_content: target,
+                });
+            }
         }
-
         if !dry_run {
-            let mut applied: Vec<usize> = Vec::new();
-            for (idx, snap) in entry.files.iter().enumerate() {
-                let target_after = snap.after_content.as_deref().unwrap();
-                if let Err(err) = atomic_write_file(&snap.path, target_after) {
-                    let mut rolled_back = Vec::new();
-                    let mut failed_paths = Vec::new();
-                    for &prev in applied.iter().rev() {
-                        let rb_res = if let Some(ref prev_disk) = current_snapshots[prev] {
-                            atomic_write_file(&entry.files[prev].path, prev_disk)
-                        } else {
-                            fs::remove_file(&entry.files[prev].path).map_err(|source| {
-                                SympatchError::Io {
-                                    path: entry.files[prev].path.display().to_string(),
-                                    source,
-                                }
-                            })
-                        };
-                        match rb_res {
-                            Ok(()) => {
-                                rolled_back.push(entry.files[prev].path.display().to_string())
-                            }
-                            Err(_) => {
-                                failed_paths.push(entry.files[prev].path.display().to_string())
+            crate::mcp::before_write()?;
+            entry.state = if redo {
+                TxState::Committed
+            } else {
+                TxState::RolledBack
+            };
+            entry.redo_order = (!redo).then(|| {
+                SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .unwrap_or_default()
+                    .as_nanos() as u64
+            });
+            entry.integrity_checksum = Some(compute_entry_checksum(&entry.files));
+            if changes.is_empty() {
+                finish_transfer(dir, &entry)?
+            } else {
+                let tx = prepare_in(
+                    dir,
+                    changes.clone(),
+                    None,
+                    TxState::Prepared,
+                    Some(Box::new(entry.clone())),
+                )?;
+                for (i, snap) in changes.iter().enumerate() {
+                    if let Err(err) = restore(
+                        &snap.path,
+                        snap.after_content.as_deref(),
+                        !snap.existed_before,
+                    ) {
+                        let mut failed_paths = Vec::new();
+                        let mut rolled_back = Vec::new();
+                        for prev in changes[..i].iter().rev() {
+                            let label = prev.path.display().to_string();
+                            if restore(
+                                &prev.path,
+                                prev.existed_before.then_some(prev.before_content.as_str()),
+                                prev.after_content.is_none(),
+                            )
+                            .is_err()
+                            {
+                                failed_paths.push(label)
+                            } else {
+                                rolled_back.push(label)
                             }
                         }
+                        abort_wal_transaction_in(dir, &tx, failed_paths.is_empty())?;
+                        if !failed_paths.is_empty() {
+                            return Err(SympatchError::RollbackFailed {
+                                tx_id: tx,
+                                rolled_back,
+                                failed_paths,
+                                reason: err.to_string(),
+                            });
+                        }
+                        return Err(err);
                     }
-                    if !failed_paths.is_empty() {
-                        return Err(SympatchError::RollbackFailed {
-                            tx_id: entry.id.clone(),
-                            rolled_back,
-                            failed_paths,
-                            reason: format!("redo failed ({err}) and rollback was incomplete"),
-                        });
-                    }
-                    return Err(err);
                 }
-                applied.push(idx);
+                commit_wal_transaction_in(dir, &tx)?;
             }
-
-            entry.state = TxState::Committed;
-            entry.integrity_checksum = Some(compute_entry_checksum(&entry.files));
-            if let Ok(undo_json) = serde_json::to_string(&entry) {
-                let _ =
-                    write_json_durable(dir, &dir.join(format!("{}.json", entry.id)), &undo_json);
-                prune_old_entries(dir, MAX_HISTORY_ENTRIES);
-            }
-            let _ = fs::remove_file(&entry_path);
         }
-
         Ok(UndoResult {
             entry_id: entry.id,
             dry_run,
-            files_restored: if dry_run { 0 } else { entry.files.len() },
+            files_restored: if dry_run { 0 } else { results.len() },
             results,
         })
     })
@@ -850,7 +975,9 @@ pub fn recover_incomplete_in(dir: &Path, dry_run: bool) -> Result<RecoveryReport
             }
             continue;
         };
-        if !verify_entry_integrity(&entry) {
+        if !verify_entry_integrity(&entry)
+            || wal_path.file_stem().is_none_or(|v| v != entry.id.as_str())
+        {
             report
                 .corrupted_entries
                 .push(wal_path.display().to_string());
@@ -867,13 +994,19 @@ pub fn recover_incomplete_in(dir: &Path, dry_run: bool) -> Result<RecoveryReport
             .map(|f| f.path.display().to_string())
             .collect();
 
-        let _ = with_path_locks(&lock_paths, || {
+        with_path_locks(&lock_paths, || {
+            if !wal_path.try_exists().map_err(|e| io(&wal_path, e))? {
+                return Ok(());
+            }
+            if !dry_run {
+                crate::mcp::before_write()?;
+            }
             let mut all_before = true;
             let mut all_after = true;
             let mut external_drift = Vec::new();
 
             for snap in &entry.files {
-                let disk_opt = fs::read_to_string(&snap.path).ok();
+                let disk_opt = contents(&snap.path)?;
                 let is_before = match (&disk_opt, snap.existed_before) {
                     (None, false) => true,
                     (Some(s), true) => hash::file_hash(s) == snap.before_hash,
@@ -881,7 +1014,7 @@ pub fn recover_incomplete_in(dir: &Path, dry_run: bool) -> Result<RecoveryReport
                 };
                 let is_after = match &disk_opt {
                     Some(s) => hash::file_hash(s) == snap.after_hash,
-                    None => false,
+                    None => entry.transfer.is_some() && snap.after_content.is_none(),
                 };
                 if !is_before {
                     all_before = false;
@@ -907,9 +1040,9 @@ pub fn recover_incomplete_in(dir: &Path, dry_run: bool) -> Result<RecoveryReport
                 return Ok(());
             }
 
-            if all_after {
+            if all_after && !matches!(entry.state, TxState::Verifying | TxState::Incomplete) {
                 if !dry_run {
-                    let _ = commit_wal_transaction_in(dir, &entry.id);
+                    commit_wal_transaction_in(dir, &entry.id)?;
                 }
                 report.recovered.push(RecoveryAction {
                     tx_id: entry.id.clone(),
@@ -922,7 +1055,7 @@ pub fn recover_incomplete_in(dir: &Path, dry_run: bool) -> Result<RecoveryReport
                 });
             } else if all_before {
                 if !dry_run {
-                    let _ = fs::remove_file(&wal_path);
+                    fs::remove_file(&wal_path).map_err(|e| io(&wal_path, e))?;
                 }
                 report.recovered.push(RecoveryAction {
                     tx_id: entry.id.clone(),
@@ -938,11 +1071,15 @@ pub fn recover_incomplete_in(dir: &Path, dry_run: bool) -> Result<RecoveryReport
                 let mut rb_failed = Vec::new();
                 if !dry_run {
                     for snap in &entry.files {
-                        let disk_opt = fs::read_to_string(&snap.path).ok();
+                        let disk_opt = contents(&snap.path)?;
                         let is_after = disk_opt
                             .as_ref()
                             .is_some_and(|s| hash::file_hash(s) == snap.after_hash);
-                        if is_after {
+                        if is_after
+                            || (entry.transfer.is_some()
+                                && snap.after_content.is_none()
+                                && disk_opt.is_none())
+                        {
                             let step = if snap.existed_before {
                                 atomic_write_file(&snap.path, &snap.before_content)
                             } else {
@@ -957,7 +1094,7 @@ pub fn recover_incomplete_in(dir: &Path, dry_run: bool) -> Result<RecoveryReport
                         }
                     }
                     if rb_failed.is_empty() {
-                        let _ = fs::remove_file(&wal_path);
+                        fs::remove_file(&wal_path).map_err(|e| io(&wal_path, e))?;
                     }
                 }
                 if rb_failed.is_empty() {
@@ -980,7 +1117,7 @@ pub fn recover_incomplete_in(dir: &Path, dry_run: bool) -> Result<RecoveryReport
                 }
             }
             Ok(())
-        });
+        })?;
     }
 
     Ok(report)
@@ -1029,6 +1166,7 @@ fn resolve_entry_path(dir: &Path, id: Option<&str>) -> Result<PathBuf> {
                     .is_some_and(|n| !n.starts_with('.'))
         })
         .collect();
+    paths.retain(|p| journal_file(p));
     paths.sort();
     paths.pop().ok_or_else(|| SympatchError::InvalidOperation {
         message: "no sympatch history available".into(),

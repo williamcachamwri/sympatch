@@ -2,9 +2,9 @@ use std::collections::HashMap;
 use std::io::Read;
 use std::path::Path;
 use std::process::{Command, Stdio};
-use std::sync::mpsc;
 use std::thread;
 use std::time::Duration;
+use std::time::Instant;
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -23,6 +23,8 @@ pub struct CompilerDiagnostic {
     pub line: usize,
     pub column: usize,
     pub message: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub span_hash: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -53,7 +55,7 @@ fn diag_key(d: &CompilerDiagnostic) -> (String, String, String, String) {
         d.severity.clone(),
         d.code.clone().unwrap_or_default(),
         norm_file,
-        norm_msg,
+        format!("{norm_msg}|{}", d.span_hash.as_deref().unwrap_or("")),
     )
 }
 
@@ -83,7 +85,7 @@ pub fn diff_compiler_diagnostics(
         if let Some(bucket) = remaining.get_mut(&key)
             && !bucket.is_empty()
         {
-            bucket.remove(0);
+            bucket.pop();
             unchanged_error_count += 1;
             continue;
         }
@@ -106,10 +108,11 @@ pub fn diff_compiler_diagnostics(
 
 /// Detect the nearest project root marker (`Cargo.toml`, `tsconfig.json`, `go.mod`) walking upward.
 pub fn detect_project_root(start: &Path) -> Option<(std::path::PathBuf, &'static str)> {
-    let mut cur = if start.is_file() {
-        start.parent()?
+    let absolute = crate::merge::absolutize_path(start);
+    let mut cur = if absolute.is_dir() {
+        absolute.as_path()
     } else {
-        start
+        absolute.parent()?
     };
     loop {
         if cur.join("Cargo.toml").is_file() {
@@ -125,6 +128,33 @@ pub fn detect_project_root(start: &Path) -> Option<(std::path::PathBuf, &'static
     }
 }
 
+pub fn check_root(path: &Path) -> Result<std::path::PathBuf> {
+    if let Some((root, _)) = detect_project_root(path) {
+        return Ok(root);
+    }
+    if std::env::var("SYMPATCH_COMPILER_CMD").is_ok_and(|s| !s.trim().is_empty()) {
+        let abs = crate::merge::absolutize_path(path);
+        if let Some(dir) = abs.ancestors().find(|d| d.is_dir()) {
+            return Ok(dir.to_owned());
+        }
+    }
+    Err(SympatchError::ValidationUnavailable {
+        path: path.display().to_string(),
+        reason: "no Cargo.toml, tsconfig.json, or go.mod found in path ancestry".into(),
+    })
+}
+
+pub(crate) fn verified_check(path: &Path) -> Result<CompilerCheckReport> {
+    let r = run_compiler_check(path, None)?;
+    if !r.success && r.error_count == 0 {
+        return Err(SympatchError::ValidationUnavailable {
+            path: r.root,
+            reason: format!("{} failed without usable diagnostics", r.tool),
+        });
+    }
+    Ok(r)
+}
+
 /// Run the detected (or `SYMPATCH_COMPILER_CMD`-overridden) compiler check and parse diagnostics.
 pub fn run_compiler_check(root: &Path, timeout_ms: Option<u64>) -> Result<CompilerCheckReport> {
     let timeout = timeout_ms.unwrap_or(DEFAULT_COMPILER_TIMEOUT_MS);
@@ -133,6 +163,8 @@ pub fn run_compiler_check(root: &Path, timeout_ms: Option<u64>) -> Result<Compil
     if let Ok(custom) = std::env::var("SYMPATCH_COMPILER_CMD") {
         let trimmed = custom.trim();
         if !trimmed.is_empty() {
+            let dir = check_root(root)?;
+            let root = dir.as_path();
             let parts: Vec<&str> = trimmed.split_whitespace().collect();
             let (cmd, args) = parts.split_first().unwrap();
             let (ok, stdout, stderr) = run_command_with_timeout(cmd, args, root, timeout)?;
@@ -217,6 +249,7 @@ fn run_command_with_timeout(
     let mut child = Command::new(cmd)
         .args(args)
         .current_dir(cwd)
+        .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
@@ -242,28 +275,37 @@ fn run_command_with_timeout(
         s
     });
 
-    let (tx, rx) = mpsc::channel();
-    let wait_handle = thread::spawn(move || {
-        let res = child.wait();
-        let _ = tx.send(res.map(|st| st.success()));
-        child
-    });
-
-    match rx.recv_timeout(Duration::from_millis(timeout_ms)) {
-        Ok(Ok(success)) => {
-            let _ = wait_handle.join();
-            let stdout = out_handle.join().unwrap_or_default();
-            let stderr = err_handle.join().unwrap_or_default();
-            Ok((success, stdout, stderr))
+    let start = Instant::now();
+    let err = |source| SympatchError::Io {
+        path: cmd.into(),
+        source,
+    };
+    loop {
+        if let Some(status) = child.try_wait().map_err(err)? {
+            while !out_handle.is_finished() || !err_handle.is_finished() {
+                if start.elapsed() >= Duration::from_millis(timeout_ms) {
+                    return Err(SympatchError::Timeout {
+                        operation: format!("compiler:{cmd}"),
+                        timeout_ms,
+                    });
+                }
+                thread::sleep(Duration::from_millis(2));
+            }
+            return Ok((
+                status.success(),
+                out_handle.join().unwrap_or_default(),
+                err_handle.join().unwrap_or_default(),
+            ));
         }
-        Ok(Err(source)) => Err(SympatchError::Io {
-            path: cmd.to_string(),
-            source,
-        }),
-        Err(_) => Err(SympatchError::Timeout {
-            operation: format!("compiler:{cmd}"),
-            timeout_ms,
-        }),
+        if start.elapsed() >= Duration::from_millis(timeout_ms) {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(SympatchError::Timeout {
+                operation: format!("compiler:{cmd}"),
+                timeout_ms,
+            });
+        }
+        thread::sleep(Duration::from_millis(5));
     }
 }
 
@@ -327,6 +369,17 @@ pub fn parse_cargo_json_diagnostics(stdout: &str) -> Vec<CompilerDiagnostic> {
             line: line_num,
             column: col_num,
             message: message_text,
+            span_hash: primary_span
+                .and_then(|s| s["text"].as_array())
+                .map(|parts| {
+                    let text = parts
+                        .iter()
+                        .filter_map(|v| v["text"].as_str())
+                        .map(str::trim)
+                        .collect::<Vec<_>>()
+                        .join("\n");
+                    crate::hash::symbol_hash(&text)
+                }),
         });
     }
     out
@@ -369,6 +422,7 @@ pub fn parse_tsc_diagnostics(stdout: &str, stderr: &str) -> Vec<CompilerDiagnost
             file: file.trim().to_string(),
             line: line_num,
             column: col_num,
+            span_hash: None,
             message: msg,
         });
     }
@@ -401,6 +455,7 @@ fn parse_generic_line_diagnostics(
                 file: parts[0].trim().to_string(),
                 line: ln,
                 column: col,
+                span_hash: None,
                 message: parts[3].trim().to_string(),
             });
         }

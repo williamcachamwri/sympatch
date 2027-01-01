@@ -214,6 +214,11 @@ pub fn load_stats(path: &Path) -> Result<SympatchStats> {
 pub fn reset_stats(path: &Path) -> Result<StatsReport> {
     let empty = SympatchStats::default();
     update_stats_at(path, |s| *s = empty.clone())?;
+    latency_store()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clear();
+    crate::cache::reset_metrics();
     Ok(empty.to_report(path))
 }
 

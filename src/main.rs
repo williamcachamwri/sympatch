@@ -18,7 +18,7 @@ use sympatch::lsp;
 use sympatch::mcp;
 use sympatch::merge::{
     BatchPatchRequest, FilePatchRequest, OutlineFilter, filter_outline_symbols, outline_file,
-    patch_batch, patch_file, read_lines_from_file, read_symbol_slice_from_file,
+    patch_batch, patch_file, read_lines_from_file, read_symbols_from_file,
 };
 use sympatch::patch::{InsertPosition, PatchOp};
 use sympatch::refactor;
@@ -279,6 +279,12 @@ enum Command {
 enum HookEvent {
     /// PreToolUse hook: auto-heals edit_file indentation/EOL drift and enforces Tree-sitter syntax verification.
     PreToolUse,
+    /// Confirm a native edit only after the host has written it.
+    PostToolUse,
+    /// Direct supported native file calls to SymPatch.
+    RequireSympatch,
+    /// Provide the SymPatch workflow at the beginning of each Antigravity turn.
+    PreInvocation,
 }
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
@@ -305,6 +311,7 @@ enum PosArg {
 }
 
 fn main() -> ExitCode {
+    history::enable_default_history();
     let cli = Cli::parse();
     let json_errors = matches!(
         &cli.command,
@@ -460,16 +467,8 @@ fn run(cli: Cli) -> Result<()> {
                 return Ok(());
             }
             let include_leading = !no_leading;
-            let mut results = Vec::with_capacity(symbols.len());
-            for sym in &symbols {
-                results.push(read_symbol_slice_from_file(
-                    &path,
-                    sym,
-                    include_leading,
-                    start_line,
-                    end_line,
-                )?);
-            }
+            let results =
+                read_symbols_from_file(&path, &symbols, include_leading, start_line, end_line)?;
             let emitted_bytes: u64 = results.iter().map(|r| r.source.len() as u64).sum();
             stats::record(|st| {
                 st.read_calls += 1;
@@ -719,13 +718,15 @@ fn run(cli: Cli) -> Result<()> {
             source,
         }),
         Command::Hook { event } => match event {
-            HookEvent::PreToolUse => {
-                hook::run_pre_tool_use_stdio().map_err(|source| SympatchError::Io {
-                    path: "<stdio>".into(),
-                    source,
-                })
-            }
-        },
+            HookEvent::PreToolUse => hook::run_pre_tool_use_stdio(),
+            HookEvent::PostToolUse => hook::run_post_tool_use_stdio(),
+            HookEvent::RequireSympatch => hook::run_routing_hook(false),
+            HookEvent::PreInvocation => hook::run_routing_hook(true),
+        }
+        .map_err(|source| SympatchError::Io {
+            path: "<stdio>".into(),
+            source,
+        }),
         Command::Stats {
             reset,
             json: as_json,
@@ -892,6 +893,7 @@ fn run(cli: Cli) -> Result<()> {
                 } else {
                     target_file
                         .parent()
+                        .filter(|p| !p.as_os_str().is_empty())
                         .map(PathBuf::from)
                         .unwrap_or_else(|| PathBuf::from("."))
                 };
@@ -903,7 +905,8 @@ fn run(cli: Cli) -> Result<()> {
                         });
                     }
                 };
-                let report = lsp::semantic_references(&root, &target_file, ln, col, timeout_ms)?;
+                let report = lsp::semantic_references(&root, &target_file, ln, col, timeout_ms)?
+                    .page(offset, max_results);
                 if as_json {
                     println!("{}", serde_json::to_string_pretty(&report).unwrap());
                 } else {
@@ -976,6 +979,7 @@ fn run(cli: Cli) -> Result<()> {
                 } else {
                     target_file
                         .parent()
+                        .filter(|p| !p.as_os_str().is_empty())
                         .map(PathBuf::from)
                         .unwrap_or_else(|| PathBuf::from("."))
                 };
@@ -995,6 +999,7 @@ fn run(cli: Cli) -> Result<()> {
                     &new_name,
                     timeout_ms,
                 )?;
+                preview.check_limit(max_files)?;
                 let res =
                     lsp::apply_semantic_rename_preview(&preview, dry_run, allow_syntax_errors)?;
                 if as_json {
@@ -1112,6 +1117,15 @@ fn run(cli: Cli) -> Result<()> {
                         d.message
                     );
                 }
+            }
+            if !report.success {
+                return Err(SympatchError::ValidationUnavailable {
+                    path: report.root,
+                    reason: format!(
+                        "{} exited unsuccessfully ({} errors)",
+                        report.tool, report.error_count
+                    ),
+                });
             }
             Ok(())
         }
@@ -1315,7 +1329,7 @@ fn build_cli_op(
             PatchOp::ReplaceLines {
                 start_line: sl,
                 end_line: el,
-                content: content.unwrap_or_default(),
+                content: need_content(content)?,
                 auto_indent,
             }
         }

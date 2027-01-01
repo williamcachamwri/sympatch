@@ -11,9 +11,9 @@ use serde_json::{Value, json};
 
 use crate::error::{Result, SympatchError, diff_syntax_diagnostics};
 use crate::hash;
-use crate::history::{self, UndoFileSnapshot};
+use crate::history::UndoFileSnapshot;
 use crate::lang::{Language, check_syntax_errors, is_jsonc_path, is_yaml_template};
-use crate::merge::{absolutize_path, atomic_write_file, with_path_locks};
+use crate::merge::{absolutize_path, with_path_locks};
 use crate::patch::make_unified_diff;
 
 pub const DEFAULT_LSP_TIMEOUT_MS: u64 = 15_000;
@@ -41,6 +41,8 @@ pub struct SemanticLocation {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SemanticRefsReport {
+    pub offset: usize,
+    pub truncated: bool,
     pub resolution_mode: String,
     pub server: String,
     pub path: String,
@@ -61,16 +63,35 @@ pub struct SemanticTextEdit {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SemanticFileEdits {
+    pub before_hash: String,
     pub path: String,
     pub edits: Vec<SemanticTextEdit>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SemanticRenamePreview {
+    pub root: PathBuf,
+    pub original_name: String,
+    pub document: PathBuf,
+    pub document_hash: String,
     pub resolution_mode: String,
     pub server: String,
     pub new_name: String,
     pub files: Vec<SemanticFileEdits>,
+}
+
+impl SemanticRefsReport {
+    pub fn page(mut self, offset: usize, limit: Option<usize>) -> Self {
+        self.offset = offset;
+        self.hits = self
+            .hits
+            .into_iter()
+            .skip(offset)
+            .take(limit.unwrap_or(200).max(1))
+            .collect();
+        self.truncated = offset.saturating_add(self.hits.len()) < self.total_hits;
+        self
+    }
 }
 
 /// Discover whether an optional external Language Server binary is available for `lang`.
@@ -144,46 +165,80 @@ fn find_in_path(program: &str) -> Option<PathBuf> {
 
 /// Convert a filesystem path to an RFC 8089 `file://` URI (handles Windows drive letters cleanly).
 pub fn path_to_file_uri(path: &Path) -> String {
-    let canon = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let canon = absolutize_path(path);
     let s = canon.to_string_lossy();
-    let stripped = s.strip_prefix(r"\\?\").unwrap_or(&s);
-    let forward = stripped.replace('\\', "/");
-    if forward.starts_with('/') {
-        format!("file://{forward}")
-    } else {
-        format!("file:///{forward}")
+    let mut path = s.into_owned();
+    if cfg!(windows) {
+        path = path
+            .strip_prefix(r"\\?\")
+            .unwrap_or(&path)
+            .replace('\\', "/");
     }
-}
-
-/// Convert a `file://` URI back into a local path string.
-pub fn file_uri_to_path(uri: &str) -> String {
-    let rest = uri.strip_prefix("file://").unwrap_or(uri);
-    let decoded = percent_decode(rest);
-    if cfg!(windows) && decoded.starts_with('/') && decoded.as_bytes().get(2) == Some(&b':') {
-        decoded[1..].replace('/', "\\")
+    let mut uri = if path.starts_with('/') {
+        String::from("file://")
     } else {
-        decoded
-    }
-}
-
-fn percent_decode(input: &str) -> String {
-    let bytes = input.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'%'
-            && i + 2 < bytes.len()
-            && let Ok(hex) = std::str::from_utf8(&bytes[i + 1..i + 3])
-            && let Ok(val) = u8::from_str_radix(hex, 16)
-        {
-            out.push(val);
-            i += 3;
-            continue;
+        String::from("file:///")
+    };
+    for b in path.bytes() {
+        if b.is_ascii_alphanumeric() || b"/:-._~".contains(&b) {
+            uri.push(b as char)
+        } else {
+            use std::fmt::Write;
+            write!(uri, "%{b:02X}").unwrap();
         }
-        out.push(bytes[i]);
-        i += 1;
     }
-    String::from_utf8_lossy(&out).into_owned()
+    uri
+}
+
+pub fn file_uri_to_path(uri: &str) -> String {
+    local_file(uri).unwrap_or_default()
+}
+
+fn local_file(uri: &str) -> Option<String> {
+    let rest = uri.strip_prefix("file://")?;
+    if !rest.starts_with('/') || rest.starts_with("//") || rest.contains(['?', '#']) {
+        return None;
+    }
+    let mut bytes = rest.as_bytes().iter().copied();
+    let mut out = Vec::new();
+    while let Some(b) = bytes.next() {
+        out.push(if b == b'%' {
+            let high = (bytes.next()? as char).to_digit(16)?;
+            let low = (bytes.next()? as char).to_digit(16)?;
+            (high * 16 + low) as u8
+        } else {
+            b
+        });
+    }
+    let decoded = String::from_utf8(out).ok()?;
+    if decoded.contains('\0') {
+        return None;
+    }
+    if cfg!(windows) {
+        if decoded.as_bytes().get(2..4) != Some(b":/") {
+            return None;
+        }
+        Some(decoded[1..].replace('/', "\\"))
+    } else {
+        Some(decoded)
+    }
+}
+
+fn invalid_edit() -> SympatchError {
+    SympatchError::InvalidOperation {
+        message:
+            "Unsupported, stale or malformed LSP workspace edit. Refresh the document and retry."
+                .into(),
+    }
+}
+
+fn validate_path(path: &Path, root: &Path) -> Result<PathBuf> {
+    crate::merge::check_target(path)?;
+    let key = crate::merge::path_key(path);
+    if !key.starts_with(crate::merge::path_key(root)) || !path.is_file() {
+        return Err(invalid_edit());
+    }
+    Ok(key)
 }
 
 fn lsp_language_id(lang: Language) -> &'static str {
@@ -204,6 +259,8 @@ fn lsp_language_id(lang: Language) -> &'static str {
 /// Minimal, zero-dependency synchronous LSP stdio client with strict timeout,
 /// document version tracking (`didOpen` / `didChange`), and orphan cleanup.
 pub struct LspSession {
+    root: PathBuf,
+    doc_hashes: HashMap<String, String>,
     child: Child,
     rx: mpsc::Receiver<Value>,
     next_id: i64,
@@ -244,6 +301,8 @@ impl LspSession {
         });
 
         let mut session = Self {
+            root: absolutize_path(root),
+            doc_hashes: HashMap::new(),
             child,
             rx,
             next_id: 1,
@@ -327,6 +386,12 @@ impl LspSession {
             let wait = deadline - now;
             match self.rx.recv_timeout(wait) {
                 Ok(msg) => {
+                    if msg.get("method").is_some() {
+                        if let Some(server_id) = msg.get("id") {
+                            self.send_json(&json!({"jsonrpc":"2.0","id":server_id,"error":{"code":-32601,"message":"Client method not supported"}}))?;
+                        }
+                        continue;
+                    }
                     if msg.get("id").and_then(Value::as_i64) == Some(id) {
                         if let Some(err) = msg.get("error") {
                             return Err(SympatchError::InvalidOperation {
@@ -354,6 +419,10 @@ impl LspSession {
     }
 
     pub fn open_document(&mut self, path: &Path, lang: Language) -> Result<String> {
+        self.send_document(path, lang).map(|(uri, _)| uri)
+    }
+
+    fn send_document(&mut self, path: &Path, lang: Language) -> Result<(String, String)> {
         let text = std::fs::read_to_string(path).map_err(|source| SympatchError::Io {
             path: path.display().to_string(),
             source,
@@ -387,7 +456,8 @@ impl LspSession {
                 }),
             )?;
         }
-        Ok(uri)
+        self.doc_hashes.insert(uri.clone(), hash::file_hash(&text));
+        Ok((uri, text))
     }
 
     pub fn is_alive(&mut self) -> bool {
@@ -458,6 +528,8 @@ impl LspSession {
         });
 
         Ok(SemanticRefsReport {
+            offset: 0,
+            truncated: false,
             resolution_mode: "lsp_semantic".into(),
             server: self.server_name.clone(),
             path: file.display().to_string(),
@@ -477,7 +549,15 @@ impl LspSession {
         new_name: &str,
         timeout_ms: u64,
     ) -> Result<SemanticRenamePreview> {
-        let uri = self.open_document(file, lang)?;
+        validate_path(file, &self.root)?;
+        let (uri, text) = self.send_document(file, lang)?;
+        let pos = line_col_to_byte(&text, line_1based, col_1based)?;
+        let ident = |c: char| c.is_alphanumeric() || matches!(c, '_' | '$');
+        let start = text[..pos].trim_end_matches(ident).len();
+        let name = &text[start..text.len() - text[pos..].trim_start_matches(ident).len()];
+        if name.is_empty() || new_name.is_empty() {
+            return Err(invalid_edit());
+        }
         let res = self.request(
             "textDocument/rename",
             json!({
@@ -492,25 +572,69 @@ impl LspSession {
         )?;
 
         let mut files = Vec::new();
-        if let Some(changes) = res.get("changes").and_then(Value::as_object) {
-            for (u, edit_arr) in changes {
-                files.push(parse_file_edits(u, edit_arr));
+        let mut seen = std::collections::HashSet::new();
+        let mut add = |uri: &str, edits: &Value, version: &Value| -> Result<()> {
+            let path = local_file(uri).ok_or_else(invalid_edit)?;
+            let p = Path::new(&path);
+            let key = validate_path(p, &self.root)?;
+            if !seen.insert(key) {
+                return Err(invalid_edit());
             }
-        } else if let Some(doc_changes) = res.get("documentChanges").and_then(Value::as_array) {
-            for dc in doc_changes {
-                if let (Some(u), Some(edits)) = (
-                    dc.get("textDocument")
-                        .and_then(|td| td.get("uri"))
-                        .and_then(Value::as_str),
-                    dc.get("edits"),
-                ) {
-                    files.push(parse_file_edits(u, edits));
+            let canonical_uri = path_to_file_uri(p);
+            if !version.is_null()
+                && (version.as_i64().is_none()
+                    || version.as_i64()
+                        != self
+                            .doc_versions
+                            .get(&canonical_uri)
+                            .copied()
+                            .map(i64::from))
+            {
+                return Err(invalid_edit());
+            }
+            let source = std::fs::read_to_string(p).map_err(|_| invalid_edit())?;
+            let before_hash = hash::file_hash(&source);
+            if self
+                .doc_hashes
+                .get(&canonical_uri)
+                .is_some_and(|h| h != &before_hash)
+            {
+                return Err(invalid_edit());
+            }
+            let edits = parse_file_edits(edits)?;
+            apply_line_col_edits(&source, &edits, name)?;
+            files.push(SemanticFileEdits {
+                path,
+                before_hash,
+                edits,
+            });
+            Ok(())
+        };
+        match (res.get("changes"), res.get("documentChanges")) {
+            (Some(Value::Object(changes)), None) => {
+                for (uri, edits) in changes {
+                    add(uri, edits, &Value::Null)?;
                 }
             }
+            (None, Some(Value::Array(changes))) => {
+                for dc in changes {
+                    let doc = &dc["textDocument"];
+                    add(
+                        doc["uri"].as_str().ok_or_else(invalid_edit)?,
+                        &dc["edits"],
+                        &doc["version"],
+                    )?;
+                }
+            }
+            (None, None) if res.is_null() || res == json!({}) => {}
+            _ => return Err(invalid_edit()),
         }
         files.sort_by(|a, b| a.path.cmp(&b.path));
-
         Ok(SemanticRenamePreview {
+            root: self.root.clone(),
+            document: absolutize_path(file),
+            document_hash: hash::file_hash(&text),
+            original_name: name.into(),
             resolution_mode: "lsp_semantic".into(),
             server: self.server_name.clone(),
             new_name: new_name.to_string(),
@@ -527,47 +651,29 @@ impl Drop for LspSession {
     }
 }
 
-fn parse_file_edits(uri: &str, edit_arr: &Value) -> SemanticFileEdits {
-    let mut edits = Vec::new();
-    if let Some(arr) = edit_arr.as_array() {
-        for e in arr {
-            let range = e.get("range");
-            let s = range.and_then(|r| r.get("start"));
-            let en = range.and_then(|r| r.get("end"));
-            let new_text = e
-                .get("newText")
-                .and_then(Value::as_str)
-                .unwrap_or("")
-                .to_string();
-            edits.push(SemanticTextEdit {
-                start_line: s
-                    .and_then(|v| v.get("line"))
-                    .and_then(Value::as_u64)
-                    .unwrap_or(0) as usize
-                    + 1,
-                start_column: s
-                    .and_then(|v| v.get("character"))
-                    .and_then(Value::as_u64)
-                    .unwrap_or(0) as usize
-                    + 1,
-                end_line: en
-                    .and_then(|v| v.get("line"))
-                    .and_then(Value::as_u64)
-                    .unwrap_or(0) as usize
-                    + 1,
-                end_column: en
-                    .and_then(|v| v.get("character"))
-                    .and_then(Value::as_u64)
-                    .unwrap_or(0) as usize
-                    + 1,
-                new_text,
-            });
-        }
-    }
-    SemanticFileEdits {
-        path: file_uri_to_path(uri),
-        edits,
-    }
+fn parse_file_edits(value: &Value) -> Result<Vec<SemanticTextEdit>> {
+    let coord = |v: &Value| {
+        v.as_u64()
+            .and_then(|n| usize::try_from(n).ok())
+            .and_then(|n| n.checked_add(1))
+            .ok_or_else(invalid_edit)
+    };
+    value
+        .as_array()
+        .ok_or_else(invalid_edit)?
+        .iter()
+        .map(|e| {
+            let start = &e["range"]["start"];
+            let end = &e["range"]["end"];
+            Ok(SemanticTextEdit {
+                start_line: coord(&start["line"])?,
+                start_column: coord(&start["character"])?,
+                end_line: coord(&end["line"])?,
+                end_column: coord(&end["character"])?,
+                new_text: e["newText"].as_str().ok_or_else(invalid_edit)?.into(),
+            })
+        })
+        .collect()
 }
 
 fn read_lsp_frame<R: BufRead>(reader: &mut R) -> std::io::Result<Option<Value>> {
@@ -739,6 +845,18 @@ pub fn semantic_rename_preview(
     })
 }
 
+impl SemanticRenamePreview {
+    pub fn check_limit(&self, max_files: Option<usize>) -> Result<()> {
+        let limit = max_files.unwrap_or(200);
+        if limit == 0 || self.files.len() > limit {
+            return Err(SympatchError::InvalidOperation {
+                message: format!("LSP rename exceeds max_files={limit}"),
+            });
+        }
+        Ok(())
+    }
+}
+
 /// Atomically apply an LSP `SemanticRenamePreview` WorkspaceEdit across disk with canonical
 /// locking, differential syntax checks, durable WAL journaling, rollback, and one unified undo_id.
 pub fn apply_semantic_rename_preview(
@@ -759,12 +877,21 @@ pub fn apply_semantic_rename_preview(
         });
     }
 
-    let paths: Vec<PathBuf> = preview
+    let mut paths: Vec<PathBuf> = preview
         .files
         .iter()
         .map(|f| PathBuf::from(&f.path))
         .collect();
+    paths.push(preview.document.clone());
     with_path_locks(&paths, || {
+        validate_path(&preview.document, &preview.root)?;
+        if hash::file_hash(&std::fs::read_to_string(&preview.document).map_err(|_| invalid_edit())?)
+            != preview.document_hash
+        {
+            return Err(invalid_edit());
+        }
+        let mut seen = std::collections::HashSet::new();
+
         struct Planned {
             path: PathBuf,
             original: String,
@@ -782,7 +909,12 @@ pub fn apply_semantic_rename_preview(
                 path: fe.path.clone(),
                 source,
             })?;
-            let patched = apply_line_col_edits(&original, &fe.edits)?;
+            if hash::file_hash(&original) != fe.before_hash
+                || !seen.insert(validate_path(&p, &preview.root)?)
+            {
+                return Err(invalid_edit());
+            }
+            let patched = apply_line_col_edits(&original, &fe.edits, &preview.original_name)?;
             if let Some(lang) = Language::from_path(&p) {
                 let skip = (lang == Language::Json && is_jsonc_path(&fe.path))
                     || (lang == Language::Yaml && is_yaml_template(&patched));
@@ -827,36 +959,7 @@ pub fn apply_semantic_rename_preview(
                     existed_before: true,
                 })
                 .collect();
-            let wal_tx = history::begin_wal_transaction(snaps, None);
-            let mut written: Vec<usize> = Vec::new();
-            for (idx, pl) in plans.iter().enumerate() {
-                if let Err(err) = atomic_write_file(&pl.path, &pl.patched) {
-                    let mut rolled_back = Vec::new();
-                    let mut failed_paths = Vec::new();
-                    for &prev in written.iter().rev() {
-                        match atomic_write_file(&plans[prev].path, &plans[prev].original) {
-                            Ok(()) => rolled_back.push(plans[prev].path.display().to_string()),
-                            Err(_) => failed_paths.push(plans[prev].path.display().to_string()),
-                        }
-                    }
-                    let ok = failed_paths.is_empty();
-                    let tx_label = wal_tx.clone().unwrap_or_else(|| "<no-wal>".into());
-                    if let Some(ref tx_id) = wal_tx {
-                        history::abort_wal_transaction(tx_id, ok);
-                    }
-                    if !ok {
-                        return Err(SympatchError::RollbackFailed {
-                            tx_id: tx_label,
-                            rolled_back,
-                            failed_paths,
-                            reason: format!("semantic rename failed ({err}) and rollback failed"),
-                        });
-                    }
-                    return Err(err);
-                }
-                written.push(idx);
-            }
-            undo_id = wal_tx.and_then(|tx| history::commit_wal_transaction(&tx));
+            undo_id = crate::merge::commit_changes(snaps, None, false)?;
         }
 
         let total_edits = plans.iter().map(|p| p.edit_count).sum();
@@ -878,47 +981,49 @@ pub fn apply_semantic_rename_preview(
     })
 }
 
-fn line_col_to_byte(source: &str, line_1based: usize, col_1based: usize) -> usize {
-    let target_line = line_1based.saturating_sub(1);
-    let target_col = col_1based.saturating_sub(1);
-    let mut cur_line = 0usize;
-    let mut line_start = 0usize;
-    for (idx, b) in source.bytes().enumerate() {
-        if cur_line == target_line {
-            line_start = idx;
+fn line_col_to_byte(source: &str, line: usize, column: usize) -> Result<usize> {
+    let line = source
+        .split('\n')
+        .nth(line.checked_sub(1).ok_or_else(invalid_edit)?)
+        .ok_or_else(invalid_edit)?
+        .trim_end_matches('\r');
+    let mut offset = line.as_ptr() as usize - source.as_ptr() as usize;
+    let mut col = 1;
+    for c in line.chars() {
+        if col >= column {
             break;
         }
-        if b == b'\n' {
-            cur_line += 1;
-            line_start = idx + 1;
-        }
+        col += c.len_utf16();
+        offset += c.len_utf8();
     }
-    let rest = &source[line_start..];
-    let mut off = 0usize;
-    let mut utf16_seen = 0usize;
-    for ch in rest.chars() {
-        if utf16_seen >= target_col || ch == '\n' {
-            break;
-        }
-        off += ch.len_utf8();
-        utf16_seen += ch.len_utf16();
-    }
-    (line_start + off).min(source.len())
+    (col == column).then_some(offset).ok_or_else(invalid_edit)
 }
 
-fn apply_line_col_edits(source: &str, edits: &[SemanticTextEdit]) -> Result<String> {
-    let mut byte_edits: Vec<(usize, usize, &str)> = edits
-        .iter()
-        .map(|e| {
-            let s = line_col_to_byte(source, e.start_line, e.start_column);
-            let en = line_col_to_byte(source, e.end_line, e.end_column);
-            (s, en.max(s), e.new_text.as_str())
-        })
-        .collect();
-    byte_edits.sort_by_key(|(s, _, _)| std::cmp::Reverse(*s));
-    let mut out = source.to_string();
-    for (s, en, rep) in byte_edits {
-        out.replace_range(s..en, rep);
+fn apply_line_col_edits(
+    source: &str,
+    edits: &[SemanticTextEdit],
+    expected: &str,
+) -> Result<String> {
+    let mut spans = Vec::new();
+    for edit in edits {
+        let start = line_col_to_byte(source, edit.start_line, edit.start_column)?;
+        let end = line_col_to_byte(source, edit.end_line, edit.end_column)?;
+        if start >= end || source.get(start..end) != Some(expected) {
+            return Err(invalid_edit());
+        }
+        spans.push((start, end, &edit.new_text));
     }
+    spans.sort_unstable();
+    let mut out = String::with_capacity(source.len());
+    let mut last = 0;
+    for (start, end, text) in spans {
+        if start < last {
+            return Err(invalid_edit());
+        }
+        out.push_str(&source[last..start]);
+        out.push_str(text);
+        last = end;
+    }
+    out.push_str(&source[last..]);
     Ok(out)
 }

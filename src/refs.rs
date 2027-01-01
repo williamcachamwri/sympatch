@@ -7,14 +7,14 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::{Result, SympatchError, diff_syntax_diagnostics};
 use crate::hash;
-use crate::history::{self, UndoFileSnapshot};
+use crate::history::UndoFileSnapshot;
 use crate::hook::max_file_size_bytes;
 use crate::indent::{UTF8_BOM, strip_utf8_bom};
 use crate::lang::{
     ByteSpan, Language, Symbol, check_syntax_errors, index_source, is_jsonc_path, is_yaml_template,
     parse_source,
 };
-use crate::merge::{absolutize_path, atomic_write_file, with_path_locks};
+use crate::merge::{absolutize_path, with_path_locks};
 use crate::patch::make_unified_diff;
 
 const DEFAULT_MAX_RESULTS: usize = 200;
@@ -43,6 +43,8 @@ fn default_true() -> bool {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ReferenceHit {
+    #[serde(default)]
+    pub is_definition: bool,
     pub path: String,
     pub language: Language,
     pub file_hash: String,
@@ -108,6 +110,9 @@ pub struct ProjectRenameFileResult {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ProjectRenameResult {
+    pub completeness: SearchCompleteness,
+    pub files_skipped: usize,
+    pub files_failed: usize,
     pub root: String,
     pub identifier: String,
     pub new_name: String,
@@ -167,10 +172,10 @@ pub fn find_references_paginated(
 
     let limit = max_results.unwrap_or(DEFAULT_MAX_RESULTS).max(1);
     let max_bytes = max_file_size_bytes();
-    let mut files = collect_candidate_files(root, respect_gitignore);
+    let mut files = collect_candidate_files(root, respect_gitignore)?;
     files.sort();
 
-    let scan = scan_files_parallel(&files, ident, max_bytes);
+    let scan = scan_files_parallel(&files, ident, max_bytes, offset.saturating_add(limit));
     let mut all_hits = scan.hits;
 
     // Deterministic ordering independent of thread completion timing.
@@ -181,7 +186,7 @@ pub fn find_references_paginated(
             .then_with(|| a.column.cmp(&b.column))
     });
 
-    let total_hits = all_hits.len();
+    let total_hits = scan.total_hits;
     let page_hits: Vec<ReferenceHit> = all_hits.into_iter().skip(offset).take(limit).collect();
     let returned_hits = page_hits.len();
     let truncated = offset.saturating_add(returned_hits) < total_hits;
@@ -244,13 +249,31 @@ pub fn rename_project(req: &ProjectRenameRequest) -> Result<ProjectRenameResult>
     }
 
     let max_files = req.max_files.unwrap_or(DEFAULT_MAX_RENAME_FILES).max(1);
-    let mut candidate_files = collect_candidate_files(&req.root, req.respect_gitignore);
+    let mut candidate_files = collect_candidate_files(&req.root, req.respect_gitignore)?;
     candidate_files.sort();
 
     // Phase 0: Parallel pre-scan to identify affected files (without holding locks yet).
     let max_bytes = max_file_size_bytes();
-    let (files_scanned, affected_paths) =
-        find_affected_files_parallel(&candidate_files, old_ident, max_bytes);
+    let scan = scan_files_parallel(&candidate_files, old_ident, max_bytes, 0);
+    let files_scanned = scan.files_scanned;
+    let files_failed = scan.files_failed;
+    let files_skipped = scan.files_skipped;
+    let completeness = if files_failed > 0 {
+        SearchCompleteness::PartialFailed
+    } else if files_skipped > 0 {
+        SearchCompleteness::PartialSkipped
+    } else {
+        SearchCompleteness::Complete
+    };
+    if !req.dry_run && completeness != SearchCompleteness::Complete {
+        return Err(SympatchError::ValidationUnavailable {
+            path: req.root.display().to_string(),
+            reason: format!(
+                "Incomplete rename scan: {files_skipped} skipped, {files_failed} failed. Narrow the root, fix unreadable files or adjust SYMPATCH_MAX_FILE_BYTES."
+            ),
+        });
+    }
+    let affected_paths = scan.affected;
     if affected_paths.len() > max_files {
         return Err(SympatchError::InvalidOperation {
             message: format!(
@@ -267,6 +290,9 @@ pub fn rename_project(req: &ProjectRenameRequest) -> Result<ProjectRenameResult>
             new_name: new_ident.to_string(),
             dry_run: req.dry_run,
             files_scanned,
+            completeness,
+            files_skipped,
+            files_failed,
             files_modified: 0,
             total_occurrences_renamed: 0,
             undo_id: None,
@@ -290,6 +316,7 @@ pub fn rename_project(req: &ProjectRenameRequest) -> Result<ProjectRenameResult>
 
         let mut plans: Vec<PlannedRename> = Vec::with_capacity(affected_paths.len());
         for path in &affected_paths {
+            crate::merge::check_target(path)?;
             let Some(lang) = Language::from_path(path) else {
                 continue;
             };
@@ -301,7 +328,7 @@ pub fn rename_project(req: &ProjectRenameRequest) -> Result<ProjectRenameResult>
                 path: path_label.clone(),
                 source,
             })?;
-            let spans = collect_identifier_spans(&original, lang, &path_label, old_ident);
+            let spans = collect_identifier_spans(&original, lang, &path_label, old_ident)?;
             if spans.is_empty() {
                 continue;
             }
@@ -359,40 +386,7 @@ pub fn rename_project(req: &ProjectRenameRequest) -> Result<ProjectRenameResult>
                     existed_before: true,
                 })
                 .collect();
-            let wal_tx = history::begin_wal_transaction(wal_snapshots, None);
-
-            let mut written: Vec<usize> = Vec::with_capacity(plans.len());
-            for (idx, plan) in plans.iter().enumerate() {
-                if let Err(err) = atomic_write_file(&plan.path, &plan.patched) {
-                    let mut rolled_back = Vec::new();
-                    let mut failed_paths = Vec::new();
-                    for &prev in written.iter().rev() {
-                        match atomic_write_file(&plans[prev].path, &plans[prev].original) {
-                            Ok(()) => rolled_back.push(plans[prev].path.display().to_string()),
-                            Err(_) => failed_paths.push(plans[prev].path.display().to_string()),
-                        }
-                    }
-                    let rollback_ok = failed_paths.is_empty();
-                    let tx_label = wal_tx.clone().unwrap_or_else(|| "<no-wal>".into());
-                    if let Some(ref tx_id) = wal_tx {
-                        history::abort_wal_transaction(tx_id, rollback_ok);
-                    }
-                    if !rollback_ok {
-                        return Err(SympatchError::RollbackFailed {
-                            tx_id: tx_label,
-                            rolled_back,
-                            failed_paths,
-                            reason: format!(
-                                "rename_project failed ({err}) and rollback was partial"
-                            ),
-                        });
-                    }
-                    return Err(err);
-                }
-                written.push(idx);
-            }
-
-            undo_id = wal_tx.and_then(|tx_id| history::commit_wal_transaction(&tx_id));
+            undo_id = crate::merge::commit_changes(wal_snapshots, None, false)?;
         }
 
         let total_occurrences_renamed: usize = plans.iter().map(|p| p.occurrences).sum();
@@ -415,6 +409,9 @@ pub fn rename_project(req: &ProjectRenameRequest) -> Result<ProjectRenameResult>
             new_name: new_ident.to_string(),
             dry_run: req.dry_run,
             files_scanned,
+            completeness,
+            files_skipped,
+            files_failed,
             files_modified,
             total_occurrences_renamed,
             undo_id,
@@ -424,6 +421,8 @@ pub fn rename_project(req: &ProjectRenameRequest) -> Result<ProjectRenameResult>
 }
 
 struct ScanAccumulator {
+    affected: Vec<PathBuf>,
+    total_hits: usize,
     files_scanned: usize,
     files_parsed: usize,
     files_skipped: usize,
@@ -431,23 +430,30 @@ struct ScanAccumulator {
     hits: Vec<ReferenceHit>,
 }
 
-fn scan_files_parallel(files: &[PathBuf], ident: &str, max_bytes: u64) -> ScanAccumulator {
+fn scan_files_parallel(
+    files: &[PathBuf],
+    ident: &str,
+    max_bytes: u64,
+    cap: usize,
+) -> ScanAccumulator {
     let workers = thread::available_parallelism()
         .map(|n| n.get())
         .unwrap_or(1)
         .clamp(1, 8);
     if files.len() < 4 || workers == 1 {
-        return scan_chunk(files, ident, max_bytes);
+        return scan_chunk(files, ident, max_bytes, cap);
     }
 
     let chunk_size = files.len().div_ceil(workers);
     thread::scope(|s| {
         let handles: Vec<_> = files
             .chunks(chunk_size)
-            .map(|chunk| s.spawn(move || scan_chunk(chunk, ident, max_bytes)))
+            .map(|chunk| s.spawn(move || scan_chunk(chunk, ident, max_bytes, cap)))
             .collect();
 
         let mut acc = ScanAccumulator {
+            affected: Vec::new(),
+            total_hits: 0,
             files_scanned: 0,
             files_parsed: 0,
             files_skipped: 0,
@@ -460,15 +466,25 @@ fn scan_files_parallel(files: &[PathBuf], ident: &str, max_bytes: u64) -> ScanAc
                 acc.files_parsed += part.files_parsed;
                 acc.files_skipped += part.files_skipped;
                 acc.files_failed += part.files_failed;
-                acc.hits.extend(part.hits);
+                acc.affected.extend(part.affected);
+                acc.total_hits += part.total_hits;
+                acc.hits.extend(
+                    part.hits
+                        .into_iter()
+                        .take(cap.saturating_sub(acc.hits.len())),
+                );
+            } else {
+                acc.files_failed += 1;
             }
         }
         acc
     })
 }
 
-fn scan_chunk(files: &[PathBuf], ident: &str, max_bytes: u64) -> ScanAccumulator {
+fn scan_chunk(files: &[PathBuf], ident: &str, max_bytes: u64, cap: usize) -> ScanAccumulator {
     let mut files_scanned = 0usize;
+    let mut total_hits = 0;
+    let mut affected = Vec::new();
     let mut files_parsed = 0usize;
     let mut files_skipped = 0usize;
     let mut files_failed = 0usize;
@@ -510,6 +526,8 @@ fn scan_chunk(files: &[PathBuf], ident: &str, max_bytes: u64) -> ScanAccumulator
         };
         let mut outline_symbols: Option<Vec<Symbol>> = None;
         let mut file_hash_str: Option<String> = None;
+        let lines = std::cell::OnceCell::<Vec<&str>>::new();
+        let mut matched = false;
 
         let mut cursor = tree.walk();
         let mut visited_children = false;
@@ -519,33 +537,62 @@ fn scan_chunk(files: &[PathBuf], ident: &str, max_bytes: u64) -> ScanAccumulator
                 && is_ref_identifier_kind(node.kind())
                 && &clean[node.start_byte()..node.end_byte()] == ident
             {
-                let symbols = outline_symbols.get_or_insert_with(|| {
-                    index_source(&source, lang, &path_label)
-                        .map(|o| o.symbols)
-                        .unwrap_or_default()
-                });
-                let fh = file_hash_str.get_or_insert_with(|| hash::file_hash(&source));
-                let pos = node.start_position();
-                let abs_byte = node.start_byte() + bom_shift;
-                let enclosing = find_innermost_enclosing(symbols, abs_byte);
-                let snippet = clean
-                    .lines()
-                    .nth(pos.row)
-                    .unwrap_or("")
-                    .trim()
-                    .chars()
-                    .take(140)
-                    .collect();
-                hits.push(ReferenceHit {
-                    path: path_label.clone(),
-                    language: lang,
-                    file_hash: fh.clone(),
-                    line: pos.row + 1,
-                    column: pos.column + 1,
-                    snippet,
-                    enclosing_symbol: enclosing.map(|s| s.qualified_name.clone()),
-                    enclosing_symbol_hash: enclosing.map(|s| s.symbol_hash.clone()),
-                });
+                total_hits += 1;
+                if !matched {
+                    affected.push(file_path.clone());
+                    matched = true;
+                }
+                if hits.len() < cap {
+                    let symbols = outline_symbols.get_or_insert_with(|| {
+                        index_source(&source, lang, &path_label)
+                            .map(|o| o.symbols)
+                            .unwrap_or_default()
+                    });
+                    let fh = file_hash_str.get_or_insert_with(|| hash::file_hash(&source));
+                    let pos = node.start_position();
+                    let abs_byte = node.start_byte() + bom_shift;
+                    let enclosing = find_innermost_enclosing(symbols, abs_byte);
+                    let snippet = lines
+                        .get_or_init(|| clean.lines().collect())
+                        .get(pos.row)
+                        .copied()
+                        .unwrap_or("")
+                        .trim()
+                        .chars()
+                        .take(140)
+                        .collect();
+                    let is_definition = node.parent().is_some_and(|p| {
+                        let kind = p.kind();
+                        (kind.ends_with("_item")
+                            || kind.ends_with("_declaration")
+                            || kind.ends_with("_definition")
+                            || matches!(
+                                kind,
+                                "variable_declarator"
+                                    | "method"
+                                    | "class"
+                                    | "module"
+                                    | "function_declarator"
+                                    | "function_signature"
+                                    | "method_signature"
+                                    | "type_spec"
+                                    | "function_expression"
+                            ))
+                            && (p.child_by_field_name("name") == Some(node)
+                                || p.child_by_field_name("declarator") == Some(node))
+                    });
+                    hits.push(ReferenceHit {
+                        is_definition,
+                        path: path_label.clone(),
+                        language: lang,
+                        file_hash: fh.clone(),
+                        line: pos.row + 1,
+                        column: pos.column + 1,
+                        snippet,
+                        enclosing_symbol: enclosing.map(|s| s.qualified_name.clone()),
+                        enclosing_symbol_hash: enclosing.map(|s| s.symbol_hash.clone()),
+                    });
+                }
             }
 
             if !visited_children && cursor.goto_first_child() {
@@ -565,6 +612,8 @@ fn scan_chunk(files: &[PathBuf], ident: &str, max_bytes: u64) -> ScanAccumulator
 
     ScanAccumulator {
         files_scanned,
+        affected,
+        total_hits,
         files_parsed,
         files_skipped,
         files_failed,
@@ -572,78 +621,15 @@ fn scan_chunk(files: &[PathBuf], ident: &str, max_bytes: u64) -> ScanAccumulator
     }
 }
 
-fn find_affected_files_parallel(
-    files: &[PathBuf],
-    ident: &str,
-    max_bytes: u64,
-) -> (usize, Vec<PathBuf>) {
-    let workers = thread::available_parallelism()
-        .map(|n| n.get())
-        .unwrap_or(1)
-        .clamp(1, 8);
-    if files.len() < 4 || workers == 1 {
-        return find_affected_chunk(files, ident, max_bytes);
-    }
-
-    let chunk_size = files.len().div_ceil(workers);
-    thread::scope(|s| {
-        let handles: Vec<_> = files
-            .chunks(chunk_size)
-            .map(|chunk| s.spawn(move || find_affected_chunk(chunk, ident, max_bytes)))
-            .collect();
-
-        let mut total_scanned = 0usize;
-        let mut affected = Vec::new();
-        for h in handles {
-            if let Ok((sc, paths)) = h.join() {
-                total_scanned += sc;
-                affected.extend(paths);
-            }
-        }
-        affected.sort();
-        (total_scanned, affected)
-    })
-}
-
-fn find_affected_chunk(files: &[PathBuf], ident: &str, max_bytes: u64) -> (usize, Vec<PathBuf>) {
-    let mut scanned = 0usize;
-    let mut affected = Vec::new();
-    for file_path in files {
-        let Some(lang) = Language::from_path(file_path) else {
-            continue;
-        };
-        if lang.ts_language().is_none() {
-            continue;
-        }
-        if fs::metadata(file_path).is_ok_and(|m| m.len() > max_bytes) {
-            continue;
-        }
-        let Ok(source) = fs::read_to_string(file_path) else {
-            continue;
-        };
-        scanned += 1;
-        if !source.contains(ident) {
-            continue;
-        }
-        let label = file_path.display().to_string();
-        if !collect_identifier_spans(&source, lang, &label, ident).is_empty() {
-            affected.push(file_path.clone());
-        }
-    }
-    (scanned, affected)
-}
-
 fn collect_identifier_spans(
     source: &str,
     lang: Language,
     path_label: &str,
     ident: &str,
-) -> Vec<ByteSpan> {
+) -> Result<Vec<ByteSpan>> {
     let (has_bom, clean) = strip_utf8_bom(source);
     let bom_shift = if has_bom { UTF8_BOM.len() } else { 0 };
-    let Ok(tree) = parse_source(clean, lang, path_label) else {
-        return Vec::new();
-    };
+    let tree = parse_source(clean, lang, path_label)?;
     let mut spans = Vec::new();
     let mut cursor = tree.walk();
     let mut visited_children = false;
@@ -671,12 +657,12 @@ fn collect_identifier_spans(
         }
         visited_children = true;
     }
-    spans
+    Ok(spans)
 }
 
-fn collect_candidate_files(root: &Path, respect_gitignore: bool) -> Vec<PathBuf> {
+fn collect_candidate_files(root: &Path, respect_gitignore: bool) -> Result<Vec<PathBuf>> {
     if root.is_file() {
-        return vec![root.to_path_buf()];
+        return Ok(vec![root.to_path_buf()]);
     }
     let mut builder = WalkBuilder::new(root);
     builder
@@ -699,12 +685,16 @@ fn collect_candidate_files(root: &Path, respect_gitignore: bool) -> Vec<PathBuf>
         });
 
     let mut out = Vec::new();
-    for entry in builder.build().flatten() {
+    for entry in builder.build() {
+        let entry = entry.map_err(|e| SympatchError::ValidationUnavailable {
+            path: root.display().to_string(),
+            reason: e.to_string(),
+        })?;
         if entry.file_type().is_some_and(|ft| ft.is_file()) {
             out.push(entry.into_path());
         }
     }
-    out
+    Ok(out)
 }
 
 fn find_innermost_enclosing(symbols: &[Symbol], abs_byte: usize) -> Option<&Symbol> {

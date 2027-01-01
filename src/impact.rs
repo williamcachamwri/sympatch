@@ -27,6 +27,8 @@ pub struct ImpactLocation {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ImpactReport {
+    pub completeness: crate::refs::SearchCompleteness,
+    pub files_failed: usize,
     pub root: String,
     pub identifier: String,
     /// Explicitly declares structural AST resolution (dynamic dispatch/reflection/overloads are potential).
@@ -54,6 +56,8 @@ pub struct RelatedContextItem {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ContextBundle {
+    pub completeness: crate::refs::SearchCompleteness,
+    pub omitted_imports: usize,
     pub path: String,
     pub language: Language,
     pub file_hash: String,
@@ -101,20 +105,7 @@ pub fn analyze_impact(
         if is_test_path(&hit.path) {
             test_files.insert(hit.path.clone());
         }
-        let is_def = hit.enclosing_symbol.as_deref().is_some_and(|enc| {
-            enc == identifier
-                || enc.ends_with(&format!("::{identifier}"))
-                || enc.ends_with(&format!(".{identifier}"))
-        }) && (hit.snippet.contains(&format!("fn {identifier}"))
-            || hit.snippet.contains(&format!("def {identifier}"))
-            || hit.snippet.contains(&format!("func {identifier}"))
-            || hit.snippet.contains(&format!("function {identifier}"))
-            || hit.snippet.contains(&format!("class {identifier}"))
-            || hit.snippet.contains(&format!("struct {identifier}"))
-            || hit.snippet.contains(&format!("enum {identifier}"))
-            || hit.snippet.contains(&format!("trait {identifier}"))
-            || hit.snippet.contains(&format!("interface {identifier}")));
-
+        let is_def = hit.is_definition;
         let loc = ImpactLocation {
             path: hit.path.clone(),
             line: hit.line,
@@ -137,6 +128,7 @@ pub fn analyze_impact(
     }
 
     Ok(ImpactReport {
+        completeness:refs.completeness,files_failed:refs.files_failed,
         root: root.display().to_string(),
         identifier: identifier.trim().to_string(),
         resolution_mode: "structural_ast".into(),
@@ -169,7 +161,7 @@ pub fn pack_context(
     })?;
     let label = file_path.display().to_string();
     let target = read_symbol(&source, lang, &label, symbol_query, true)?;
-    let imports = extract_import_lines(&source, lang);
+    let mut imports = extract_import_lines(&source, lang);
 
     // Derive byte budget from either explicit max_bytes or max_estimated_tokens (~4 bytes/token).
     let byte_budget = match (max_bytes, max_estimated_tokens) {
@@ -179,45 +171,58 @@ pub fn pack_context(
         (None, None) => 16 * 1024,
     };
 
-    let mut used_bytes = target.source.len() + imports.iter().map(|i| i.len() + 1).sum::<usize>();
-
-    // Extract leaf identifier name for cross-file caller discovery.
+    let mut used_bytes = target.source.len();
+    if used_bytes > byte_budget {
+        return Err(SympatchError::InvalidOperation {
+            message: format!(
+                "target requires {used_bytes} bytes, exceeds budget {byte_budget}. Request a line slice or raise max_bytes."
+            ),
+        });
+    }
+    let import_count = imports.len();
+    imports.retain(|line| {
+        if used_bytes + line.len() + 1 > byte_budget {
+            return false;
+        }
+        used_bytes += line.len() + 1;
+        true
+    });
+    let omitted_imports = import_count - imports.len();
     let leaf = target
         .qualified_name
-        .rsplit(
-            ["::", ".", " > "]
-                .as_slice()
-                .first()
-                .copied()
-                .unwrap_or("::"),
-        )
+        .rsplit("::")
         .next()
-        .unwrap_or(&target.qualified_name)
+        .unwrap_or_default()
         .rsplit('.')
         .next()
-        .unwrap_or(&target.qualified_name)
+        .unwrap_or_default()
         .trim();
-
     let mut related_callers = Vec::new();
     let mut omitted_callers = 0usize;
-    let mut seen: BTreeSet<(String, String)> = BTreeSet::new();
-    seen.insert((label.clone(), target.qualified_name.clone()));
-
-    if root.exists()
-        && !leaf.is_empty()
-        && let Ok(refs) = find_references_paginated(root, leaf, Some(200), 0, true)
+    let mut seen = BTreeSet::new();
+    seen.insert((
+        crate::merge::path_key(file_path),
+        target.qualified_name.clone(),
+    ));
+    let refs = find_references_paginated(root, leaf, Some(200), 0, true)?;
+    let mut completeness = refs.completeness;
     {
         for hit in refs.hits {
             let Some(ref enc) = hit.enclosing_symbol else {
                 continue;
             };
-            if !seen.insert((hit.path.clone(), enc.clone())) {
+            if !seen.insert((crate::merge::path_key(Path::new(&hit.path)), enc.clone())) {
                 continue;
             }
             let p = Path::new(&hit.path);
             let Ok(h_src) = fs::read_to_string(p) else {
+                completeness = crate::refs::SearchCompleteness::PartialFailed;
                 continue;
             };
+            if crate::hash::file_hash(&h_src) != hit.file_hash {
+                completeness = crate::refs::SearchCompleteness::PartialFailed;
+                continue;
+            }
             let Ok(outline) = cache::index_source_cached(&h_src, hit.language, &hit.path) else {
                 continue;
             };
@@ -245,6 +250,8 @@ pub fn pack_context(
 
     let estimated_tokens_heuristic = used_bytes.div_ceil(4);
     Ok(ContextBundle {
+        omitted_imports,
+        completeness,
         path: label,
         language: lang,
         file_hash: target.file_hash,
