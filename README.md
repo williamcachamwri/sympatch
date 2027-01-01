@@ -1,180 +1,186 @@
-# sympatch
+# SymPatch
 
-AST-aware file editor for coding agents. It ships as a single Rust binary that runs as a CLI, an MCP server (JSON-RPC 2.0 over stdio), and a `PreToolUse` edit guard hook.
+SymPatch checks source edits before they reach disk and records confirmed changes for undo. Its Windows plugin works with Antigravity's built-in file tools, so you can review native **Created** and **Edited** rows while SymPatch runs in the background.
 
-Instead of reading whole files and patching by brittle substring matching, `sympatch` addresses symbols by Tree-sitter AST spans, checks syntax before touching disk, and auto-merges concurrent edits to disjoint symbols under advisory file locks.
+The same Rust binary provides a [CLI](#cli-examples) and a [stdio MCP server](#mcp-server-for-other-clients) for symbol reads, structural changes, project searches and recovery. See the [language matrix](CAPABILITY_MATRIX.md) for the 20 supported languages and formats.
 
-## Why pair it with built-in agent tools
+[Install](#install-in-antigravity-on-windows) · [Verify a real edit](#verify-a-real-edit) · [Benchmarks](#benchmarks) · [Limits](#limits-and-safeguards)
 
-Default coding-agent tools (such as Antigravity's built-in `read_file`, `edit_file`, and `write_file`) work on raw text. `sympatch` fixes the failure modes that show up in real repositories without giving up native IDE diff summaries (`Edited file +x -y`):
+## Install in Antigravity on Windows
 
-| Area | Built-in `read_file` / `edit_file` | With `sympatch` (hook + MCP) |
-| --- | --- | --- |
-| Context cost on large files | Reads whole files or guesses line ranges | Filtered `outline` (`query`/`kind`/`max_depth`) + scoped/sliced `read` cuts payload by `68.7%–84.9%` on `790–1,865`-line files |
-| Broken syntax | Writes invalid syntax to disk; caught only after a build/lint cycle | Re-parses in memory before disk writes and blocks new syntax errors |
-| Whitespace, CRLF, BOM drift | Exact-substring match fails on 1-space indent, EOL, or line-wrap drift | Auto-heals EOL, indentation, and unambiguous token-stream wrapping; keeps UTF-8 BOM |
-| Parallel agents on one file | Stale-text failures or silent last-writer-wins overwrites | BLAKE3 per-symbol CAS + file locks auto-merge disjoint edits and `ensure_import`; rejects true collisions (`SYMBOL_CONFLICT`) |
-| Renames and references | Text search/replace matches comments, strings, and substrings | `.gitignore`-aware parallel AST `refs` and cross-file atomic `rename_project` skip comments/strings and verify syntax across every file |
-| Multi-file safety and undo | Sequential writes with no rollback boundary | All-or-nothing batches (`create_file` + `replace_lines` + AST ops) plus a unified 20-entry CAS undo journal covering both MCP and guarded `edit_file`/`write_file` |
+### Build and install
 
-Normal single-agent edits keep using native `edit_file` / `write_file` guarded by `PreToolUse`, so Antigravity keeps showing native `+x -y` diffs while gaining syntax checks and drift healing automatically.
+Install [Antigravity](https://antigravity.google/), Git and [stable Rust](https://rustup.rs/). On Windows with the MSVC toolchain, install Visual Studio Build Tools with **Desktop development with C++** and a Windows SDK. The bundled Tree-sitter grammars need a C/C++ compiler.
 
-## What it does
+Open PowerShell as your normal Windows user. If you already have the repository, start at the build command in its root directory.
 
-- **20 languages and formats**: Rust, TypeScript/TSX, JavaScript/JSX, Python, Go, C, C++, Java, C#, Bash, Ruby, PHP, HTML, CSS, JSON/JSONC, TOML, YAML, and Markdown. See [CAPABILITY_MATRIX.md](CAPABILITY_MATRIX.md) for exact per-language support and limits.
-- **13 patch operations**: `replace_symbol`, `replace_body`, `replace_signature`, `insert_before`, `insert_after`, `insert_inside`, `delete_symbol`, `rename_symbol` (AST identifiers only, skips comments and strings), `ensure_import` / `remove_import` / `organize_imports` (idempotent, header-aware, commutative across agents), `create_file` (refuses overwrite, creates parent dirs, deleted cleanly on undo), and `replace_lines` (1-indexed inclusive fallback with syntax guard and CAS `base_file_hash`).
-- **13 MCP tools**: `sympatch_outline`, `sympatch_read`, `sympatch_patch`, `sympatch_batch`, `sympatch_rename_project`, `sympatch_refactor`, `sympatch_undo`, `sympatch_redo`, `sympatch_recover`, `sympatch_refs`, `sympatch_diff`, `sympatch_impact`, `sympatch_stats`.
-- **Differential pre-write syntax guard & optional compiler verification**: compares Tree-sitter diagnostics by `(kind, normalized_snippet)` before and after edits so replacing Error A with Error B is caught even when error counts match, while pure line shifts do not trigger false positives. Pass `--verify-compiler` / `verify_compiler: true` to run differential compiler checks (`cargo check --message-format=json`, `tsc --noEmit`, `go vet`, or `SYMPATCH_COMPILER_CMD`) and automatically roll back on `SEMANTIC_REGRESSION` (catching cross-symbol signature-vs-caller semantic merge conflicts).
-- **Safe structural refactorings (`sympatch_refactor`)**: cross-file atomic `move_symbol` (preserves leading docs/attributes/decorators with unified WAL undo/redo), `organize_imports` (deduplicates and sorts import blocks preserving BOM/EOL/Go groups), `unused_imports` (Tree-sitter AST identifier report with explicit structural limits), and `compiler_check`.
-- **Bounded content-addressed AST cache & incremental parsing**: caches parsed outlines keyed by `(BLAKE3(source), language, path)` (bounded to 128 entries / 16 MiB) so warm MCP calls drop from `8.56 ms` to `0.15–0.32 ms` with zero stale-cache risk, plus verified incremental Tree-sitter re-parsing and `O(N log L)` line indexing (indexes a 10 MiB / 209,961-function Rust file in `2.46 s`).
-- **Crash-recoverable WAL transactions, Redo & Idempotency**: writes a BLAKE3-checksummed `Prepared` WAL before modifying target files, supports crash recovery (`sympatch recover`), CAS-checked `undo` and `redo`, explicit `ROLLBACK_FAILED` reporting, and `idempotency_key` deduplication.
-- **`.gitignore`-aware parallel `refs`, cross-file `rename_project`, AST `diff`, and `impact` / `context`**: reports true `total_hits` separately from paginated `returned_hits`, skips comments/strings/build folders, computes structural symbol/import/diagnostic diffs, and packs byte-budgeted caller-signature context bundles.
-- **Pooled zero-dependency LSP client**: lazily spawns and reuses external language servers (`sympatch lsp-check`: `rust-analyzer`, `typescript-language-server`, `pyright-langserver`, `gopls`, `clangd`) with idle eviction, `didOpen`/`didChange` document versioning, clean EOF shutdown, and atomic WAL-backed semantic rename (`--semantic` / `semantic: true` on `refs` and `rename_project`). Returns explicit `SEMANTIC_UNAVAILABLE` when absent—never silently falls back to textual rename.
-- **MCP cancellation & runtime observability**: handles `$/cancelRequest` and `notifications/cancelled` (`-32800`), tracks in-process P50/P95/P99/Max latency histograms in `sympatch_stats`, and emits optional single-line JSON logs strictly to `stderr` when `SYMPATCH_LOG=info` is set (never touching `stdout` or logging source code).
-- **Configurable `PreToolUse` hook (`PERMISSIVE` / `BALANCED` / `STRICT`)**: pairs with native `edit_file` / `write_file` tools to keep native diffs while enforcing syntax guards, configurable `SYMPATCH_MAX_FILE_BYTES`, BOM/CRLF preservation, drift healing, and unified Hook+MCP undo snapshots.
+```powershell
+git clone https://github.com/williamcachamwri/sympatch.git
+Set-Location .\sympatch
+cargo build --release --locked
+if ($LASTEXITCODE -ne 0) { throw "Build failed" }
+powershell.exe -NoProfile -ExecutionPolicy RemoteSigned -File .\scripts\install-antigravity.ps1
+```
+
+The [installer](scripts/install-antigravity.ps1) verifies the binary checksum and prints the installed version, binary path and backup directory. It installs one global plugin at `~/.gemini/config/plugins/sympatch/` with the two [edit hooks](integrations/antigravity/hooks.json), a [rule](integrations/antigravity/rules/AGENTS.md), an optional skill and an MCP server. You can use the same installation across projects. Registering a second server in the global MCP config is unnecessary.
+
+### Load the plugin
+
+Open **Plugins → Installed** in Antigravity and check that **SymPatch AST Editor** is enabled. Some versions call this section **Customizations**. Start a new chat. Restart Antigravity if the plugin is missing or the old binary is still active.
+
+For ordinary edits, use a normal coding request. Antigravity calls `write_file` or `edit_file` and keeps its own review UI. Explicit MCP requests such as a batch, dry run, semantic rename or transaction recovery appear as MCP calls.
+
+### Verify a real edit
+
+Try this in an empty workspace or a new chat without a project.
+
+> Create a new `demo_calculator.py` with add, subtract, multiply and divide. Stop if that file already exists. Then edit the same file to add type hints and handle division by zero. Leave all other files alone.
+
+Look for **Created** and **Edited** in the expanded tool group. The counts come from Antigravity. To verify that SymPatch handled the writes, run this read-only check in PowerShell.
+
+```powershell
+$plugin = Join-Path $HOME '.gemini\config\plugins\sympatch'
+$exe = (Get-Content -LiteralPath "$plugin\mcp_config.json" -Raw -Encoding UTF8 | ConvertFrom-Json).mcpServers.sympatch.command
+& $exe --version
+
+$data = Join-Path $HOME '.gemini\antigravity\plugin_data\sympatch'
+Get-Content -LiteralPath "$data\stats.json" -Raw | ConvertFrom-Json |
+    Select-Object hook_calls, hook_syntax_blocked, hook_tool_names
+
+Get-ChildItem -LiteralPath "$data\history" -File -Filter '*.json' |
+    Sort-Object LastWriteTime -Descending | Select-Object -First 5 |
+    ForEach-Object { Get-Content -Raw -LiteralPath $_.FullName -Encoding UTF8 | ConvertFrom-Json } |
+    Select-Object id, state, @{Name='File'; Expression={ $_.files.path -join ', ' }} |
+    Format-List
+```
+
+For two separate successful writes, expect two recent `committed` entries for the same path. The hook counter includes rejected attempts as well. In a live Windows check, the two transactions matched the native creation (`+15 -0`) and edit (`+6 -4`), and the final snapshot matched the file on disk. Counts depend on the code generated.
+
+### If native counts are missing
+
+- Choose **Settings → General → Interface Layout → Developer**. Expand **Worked for…** and the tool group. **Appearance → Conversation steps → Verbose** expands active groups but cannot add missing diff data.
+- Check the destination. In the tested Antigravity build, edits under `brain/<conversation-id>/scratch/` lacked the native `fileDiff` field. With no workspace or chosen directory, the plugin rule asks the agent to put new user-requested code in `~/.gemini/antigravity/scratch/<conversation-id>/`. This is an instruction to the agent. Hooks never redirect writes or move existing files.
+- Check the plugin history if the UI only shows filenames. SymPatch leaves the native result untouched and adds no duplicate badges, chat messages or separate diff files.
+
+### Upgrade or disable
+
+Update your checkout with `git pull --ff-only`, then rerun the build and install commands. The installer keeps the previous binary and saves replaced configuration files under `~/.gemini/config/sympatch-backups/`. To roll back, restore the files from the printed backup directory to the plugin directory at their original relative paths, then restart Antigravity. To stop the hooks, disable the plugin in **Plugins → Installed**. Upgrades leave the undo journal in place.
 
 ## Benchmarks
 
-Measured on Windows 10 x64 (Intel Core i5-14450HX, 16 logical cores, `rustc 1.100.1`, `--release` with `opt-level = 3`, thin LTO, `strip = "symbols"`, `panic = "abort"`), `N = 30` runs after warm-up via [scripts/benchmark.ps1](scripts/benchmark.ps1).
+**SymPatch 0.7.4** on Windows 10 x64, Intel Core i5-14450HX (16 logical processors), Windows PowerShell 5.1 and Rust 1.100.1. Measured on 2027-01-01 with the release build of [`d85ab25`](https://github.com/williamcachamwri/sympatch/commit/d85ab25dcf336a85ee75d2e8f1bc255d2d6d3b9d). The [JSON report](benchmarks/windows-0.7.4.json) includes the binary SHA-256, sample counts, percentiles and memory usage.
 
-- **Single static binary**: `23.07 MiB` (`24,191,488` bytes, 0 external runtime dependencies beyond bundled grammars + `ignore`)
-- **MCP server memory**: `3.90 MiB` idle RSS, `17.32 MiB` peak RSS during benchmark workload
-- **Large-file scaling (cold CLI)**: `1 MiB` (21,853 functions) in `250.9 ms`; `5 MiB` (107,159 functions) in `1,237.6 ms`; `10 MiB` (209,961 functions) in `2,456.7 ms`
-- **500-request warm MCP soak**: `183.76 ms` total (`0.368 ms/req` avg, `97.0%` AST cache hit rate)
-- **Test suite**: 124 tests passing across 13 test targets (unit, logic invariants, `proptest` property/differential/metamorphic, WAL crash recovery, 32-thread concurrency stress, 1 KiB–5 MiB large files, real `cargo check` rollback, pooled LSP PID reuse & atomic rename, `move_symbol`, `organize_imports`, `unused_imports`, MCP cancellation/logging, golden snapshots, 20-language roundtrips, CLI + MCP E2E)
+### Native edit hooks
 
-### Warm persistent MCP latency (`N = 30`)
+| Operation on `src/hash.rs` | Median | P95 |
+| --- | ---: | ---: |
+| Pre-hook only, stats and history off | 5.910 ms | 15.943 ms |
+| Pre-hook, file write and post-hook, stats and undo on | **19.477 ms** | **36.525 ms** |
 
-| MCP call | `v0.5.0` P50 | `v0.7.0` P50 | `v0.7.0` P95 | Speedup |
-| --- | --- | --- | --- | --- |
-| `ping` | `0.022 ms` | `0.021 ms` | `0.120 ms` | `1.0x` |
-| `sympatch_outline` (`src/patch.rs`, 72 KB) | `8.560 ms` | `0.319 ms` | `0.452 ms` | `26.8x` |
-| `sympatch_read` (`src/patch.rs`, 1 symbol) | `8.348 ms` | `0.146 ms` | `0.310 ms` | `57.2x` |
-| `sympatch_patch` (`--dry-run`, `src/hash.rs`) | `1.058 ms` | `0.468 ms` | `0.608 ms` | `2.3x` |
-| `sympatch_refs` (`src/`, parallel `.gitignore`, 22 files) | `17.884 ms` (16 files) | `31.174 ms` (22 files) | `33.580 ms` | `0.71 files/ms` |
+The second row measures a local edit on a disposable copy of the 1,800-byte Rust file. PowerShell starts the two hook processes and writes the file between them. The script alternates a one-line change and its inverse, checks the hook decisions and verifies a real undo after timing. The measurement includes process startup and disk I/O. It excludes model generation, Antigravity scheduling and UI rendering.
 
-### Cold CLI latency (includes OS process spawn, `N = 30`)
+### CLI and MCP latency
 
-| Command | P50 | P95 | Mean |
-| --- | --- | --- | --- |
-| `sympatch --version` | `4.80 ms` | `17.45 ms` | `5.87 ms` |
-| `sympatch hook pre-tool-use` (`edit_file` check) | `5.54 ms` | `17.32 ms` | `6.50 ms` |
-| `sympatch patch --op replace-body --dry-run` | `6.31 ms` | `20.40 ms` | `7.67 ms` |
-| `sympatch patch --op ensure-import --dry-run` | `6.56 ms` | `18.37 ms` | `7.44 ms` |
-| `sympatch outline src/patch.rs --json` | `15.97 ms` | `25.38 ms` | `17.42 ms` |
-| `sympatch refs src strip_utf8_bom --json` | `39.69 ms` | `48.24 ms` | `40.88 ms` |
-| `sympatch rename-project src ... --dry-run` | `79.11 ms` | `87.90 ms` | `80.30 ms` |
+Each row uses 30 samples after warm-up. The CLI starts a new process for each call after three warm-ups. MCP uses one initialized stdio process with five warm-ups per operation. History and stats are disabled for these comparisons. All times are in milliseconds.
 
-### Context size reduction (UTF-8 bytes; nightly CI also measures `tiktoken` `cl100k_base` & `o200k_base` on `ripgrep@14.1.1`)
+| Operation | CLI median | CLI P95 | MCP median | MCP P95 |
+| --- | ---: | ---: | ---: | ---: |
+| Outline `src/patch.rs` | 15.825 | 22.603 | 0.329 | 0.483 |
+| Read `do_ensure_import` | 13.770 | 28.514 | 0.170 | 0.212 |
+| Replace `file_hash` body, dry run | 6.647 | 15.267 | 0.602 | 0.738 |
+| Find `strip_utf8_bom` references in `src/` | 31.804 | 40.862 | 22.430 | 27.608 |
 
-| File | Full file | `outline` + `read` (1 symbol) | Byte reduction |
-| --- | --- | --- | --- |
-| `src/patch.rs` (`do_ensure_import`) | `72,098 B` | `10,054 B` (`7,691 + 2,363`) | `86.1%` |
-| `src/lang/code.rs` (`collect_python`) | `30,739 B` | `4,878 B` (`2,332 + 2,546`) | `84.1%` |
-| `src/merge.rs` (`patch_file`) | `41,188 B` | `8,495 B` (`4,212 + 4,283`) | `79.4%` |
-| `src/hook.rs` (`evaluate_edit_file`) | `47,925 B` | `15,830 B` (`8,000 + 7,830`) | `67.0%` |
+The release binary was **23.33 MiB**. The MCP process used **4.02 MiB** of resident memory after initialization and peaked at **20.17 MiB** during this workload.
 
-## Setup
+### Context size
 
-### Let your coding agent set it up
+The script compares each file on disk with the combined UTF-8 stdout of `outline` and one symbol `read` in text mode. The percentages describe bytes for these specific reads. Token counts and model costs depend on the client and tokenizer.
 
-Paste this prompt into Antigravity (or another MCP-capable coding agent):
+| File and symbol | Full file | Outline + read | Fewer bytes |
+| --- | ---: | ---: | ---: |
+| `src/patch.rs` · `do_ensure_import` | 59,400 | 6,686 | 88.74% |
+| `src/hook.rs` · `evaluate_edit_file` | 54,990 | 17,230 | 68.67% |
+| `src/lang/code.rs` · `collect_python` | 31,540 | 4,802 | 84.77% |
+| `src/merge.rs` · `patch_file` | 40,131 | 6,443 | 83.95% |
 
-```text
-Clone https://github.com/williamcachamwri/sympatch and build it with `cargo build --release`.
-Install the compiled `sympatch` binary for my agent setup:
-1. Register the MCP server running `sympatch mcp`.
-2. Add a `PreToolUse` hook running `sympatch hook pre-tool-use` matched only to file edit/write tools (`edit_file|write_file|replace_file_content|multi_replace_file_content|write_to_file`, timeout 10s).
-3. Add short instructions telling the agent to use `sympatch_outline`, `sympatch_read`, and `sympatch_refs` before editing large files, keep native `edit_file`/`write_file` for normal single-agent edits, and use `sympatch_patch`/`sympatch_batch`/`sympatch_undo` for concurrent edits, `ensure_import`, scoped renames, or atomic rollbacks.
-4. Verify with `sympatch --version` and a dry-run test, then report the installed paths.
+### Reproduce the measurements
+
+Run the [benchmark script](scripts/benchmark.ps1) from the repository root. The published run used LF source files. Checkout line endings, hardware and background activity can change the results.
+
+```powershell
+cargo build --release --locked
+powershell.exe -NoProfile -ExecutionPolicy RemoteSigned -File .\scripts\benchmark.ps1 `
+    -BinaryPath .\target\release\sympatch.exe -RepoRoot . `
+    -OutJsonPath .\target\benchmark.json -Runs 30
 ```
 
-### Manual setup
+## CLI examples
 
-Build the binary:
+Use `sympatch` from your PATH or replace it with the executable in `target/release/`. On Windows, `& $exe` from the verification step runs the installed binary. The examples below use a POSIX shell and leave source files unchanged.
 
 ```bash
-cargo build --release
-cargo test --all-targets
+sympatch outline src/patch.rs --max-depth 0 --query ensure
+sympatch read src/patch.rs do_ensure_import --json
+sympatch read src/patch.rs --start-line 1 --end-line 25
+sympatch refs src strip_utf8_bom
+
+sympatch patch src/hash.rs --op replace-body --symbol file_hash \
+  --content 'blake3::hash(content.as_bytes()).to_hex()[..16].to_string()' --dry-run
+sympatch patch src/lib.rs --op ensure-import --content 'use std::sync::Arc;' --dry-run
+sympatch rename-project src strip_utf8_bom strip_bom_v2 --dry-run
 ```
 
-#### 1. MCP server (`mcp_config.json`)
+Run `sympatch patch --help` for all 13 operations. These include replacing a symbol, body, signature or line range, inserting code, deleting or renaming a symbol, managing imports and creating files. Use `--base-file-hash` and `--expected-symbol-hash` with values from a fresh read to detect stale edits.
+
+### Undo and recovery
+
+Use `sympatch undo --list` to find a transaction, then preview with `sympatch undo --id <id> --dry-run`. Omit `--dry-run` to apply it. Use `sympatch redo` to reapply an undone change and `sympatch recover --dry-run` to inspect interrupted transactions.
+
+The standalone CLI uses `~/.sympatch/history` by default. To inspect the Antigravity journal with the CLI, set `SYMPATCH_HISTORY_DIR` to the plugin's `history` directory for that command. The journal contains source snapshots. Keep it private.
+
+## MCP server for other clients
+
+Clients that support stdio MCP can start the release binary directly. Replace the command with an absolute path. Antigravity's installer already handles this configuration.
 
 ```json
 {
   "mcpServers": {
     "sympatch": {
-      "command": "/path/to/sympatch",
+      "command": "/absolute/path/to/sympatch",
       "args": ["mcp"]
     }
   }
 }
 ```
 
-#### 2. `PreToolUse` edit guard hook (`hooks.json`)
+| Task | MCP tools |
+| --- | --- |
+| Inspect symbols, references and impact | `sympatch_outline`, `sympatch_read`, `sympatch_refs`, `sympatch_diff`, `sympatch_impact` |
+| Apply edits and refactors | `sympatch_patch`, `sympatch_batch`, `sympatch_rename_project`, `sympatch_refactor` |
+| Manage history and diagnostics | `sympatch_undo`, `sympatch_redo`, `sympatch_recover`, `sympatch_stats` |
 
-Pair `sympatch hook pre-tool-use` with your native file edit tools. Restrict `matcher` to edit/write tools so read-only and shell tools add zero overhead:
+A client with native edit hooks can pair `sympatch hook pre-tool-use` and `sympatch hook post-tool-use` on the same write tools. Both events need matching `conversationId`, `toolCall.id`, path arguments and working directory. The [Antigravity example](integrations/antigravity/hooks.json) shows the event matchers.
 
-```json
-{
-  "sympatch-edit-guard": {
-    "PreToolUse": [
-      {
-        "matcher": "edit_file|write_file|replace_file_content|multi_replace_file_content|write_to_file",
-        "hooks": [
-          {
-            "type": "command",
-            "command": "/path/to/sympatch hook pre-tool-use",
-            "timeout": 10
-          }
-        ]
-      }
-    ]
-  }
-}
+## Limits and safeguards
+
+- **Native edits.** The pre-hook simulates supported writes and checks for new syntax diagnostics. The post-hook records undo only after a successful host result and a matching disk hash. Antigravity handles concurrency for its own writes. Direct shell writes, disabled plugins and hook failures or timeouts can bypass the guard.
+- **Policy.** The default `balanced` policy skips unverified edits such as oversized files. Set `SYMPATCH_HOOK_POLICY=strict` to reject unverified edits on supported formats. `SYMPATCH_MAX_FILE_BYTES` defaults to 512 KiB. See [language-specific exceptions](CAPABILITY_MATRIX.md).
+- **Structural edits.** A pre-existing syntax error is allowed if no new diagnostic appears. Tree-sitter matches identifiers structurally. Use `sympatch lsp-check` to check optional language servers and `--semantic --line L --column C` on `refs` or `rename-project` for type-aware resolution. Missing servers return `SEMANTIC_UNAVAILABLE`.
+- **Compiler checks.** Supported patch operations accept `--verify-compiler` or `verify_compiler: true` for a before/after comparison using Cargo, TypeScript, Go or `SYMPATCH_COMPILER_CMD`. A new compiler regression triggers rollback.
+- **Transactions.** CLI and MCP writes support a write-ahead journal, hash-checked undo and redo, and idempotency keys. Multi-file writes can be recovered after interruption. Other processes can see intermediate states during commit. Project rename rejects incomplete scans and unsupported workspace edits.
+- **MCP runtime.** The process caches up to 128 outlines with a 16 MiB estimated limit. Cancellation is honored before the write phase. `sympatch_stats` exposes latency and cache counters. Set `SYMPATCH_LOG=info` for structured stderr logs. Context budgets cover selected source, imports and estimated caller content. JSON and transport overhead add bytes.
+
+## Development
+
+Run the checks from the repository root. The child process below isolates test activity from the user's normal history and stats. Journal tests use disposable locations. Library applications can opt into automatic journaling with `history::enable_default_history()`.
+
+```powershell
+cargo fmt --all --check
+cargo clippy --locked --all-targets -- -D warnings
+powershell.exe -NoProfile -Command '$env:SYMPATCH_DISABLE_HISTORY=1; $env:SYMPATCH_DISABLE_STATS=1; cargo test --locked --all-targets'
 ```
 
-The hook reads `{ "toolCall": { "name": "...", "args": { ... } } }` on stdin and writes `{ "decision": "allow" | "deny", "reason"?: "...", "overwrite"?: { ... } }` on stdout. On unrecognized payloads or unsupported extensions it fails open (`allow`).
-
-Telemetry (`sympatch stats`) and the 20-entry undo journal (`sympatch undo`) default to `$PLUGIN_DATA` when set, otherwise `~/.sympatch/`. Override them with `SYMPATCH_STATS_PATH` and `SYMPATCH_HISTORY_DIR` (or disable with `SYMPATCH_DISABLE_STATS=1` / `SYMPATCH_DISABLE_HISTORY=1`).
-
-## Quick usage
-
-```bash
-# Symbol outline (optionally filtered by query, kind, or depth)
-sympatch outline src/patch.rs --max-depth 0 --query ensure
-
-# Read specific symbols (or slice long functions / raw line ranges)
-sympatch read src/patch.rs do_ensure_import --json
-sympatch read src/patch.rs --start-line 1 --end-line 25
-
-# Find exact AST identifier references across a repo (parallel, .gitignore-aware)
-sympatch refs src strip_utf8_bom
-
-# Atomically rename an AST identifier across a repo with one unified undo
-sympatch rename-project src old_name new_name --dry-run
-
-# Create a new file or replace a line range with syntax verification
-sympatch patch src/new_mod.rs --op create-file --content 'pub fn ok() -> bool { true }'
-sympatch patch src/lib.rs --op replace-lines --start-line 1 --end-line 1 --content '// header'
-
-# Patch a function body with dry-run diff preview
-sympatch patch src/hash.rs --op replace-body --symbol file_hash \
-  --content 'blake3::hash(content.as_bytes()).to_hex()[..16].to_string()' --dry-run
-
-# Idempotently add an import
-sympatch patch src/lib.rs --op ensure-import --content 'use std::sync::Arc;'
-
-# Inspect or roll back recent transactions (MCP + guarded edit_file/write_file)
-sympatch undo --list
-sympatch undo --dry-run
-sympatch undo
-```
-
-## Limitations
-
-- Built-in `rename_symbol`, `refs`, `rename_project`, `unused_imports`, and `impact` default to Tree-sitter structural AST matching (`resolution_mode: "structural_ast"`). Pass `--semantic --line L --column C` (or `semantic: true` in MCP) when type-checked LSP resolution is required, and pass `--verify-compiler` / `verify_compiler: true` when you want post-commit compiler diff rollback (`cargo check` / `tsc` / `go vet`).
-- Files that already had syntax errors before an edit are allowed as long as the edit does not introduce any new `(kind, snippet)` syntax diagnostic (replacing Error A with Error B is blocked).
+The [audit](AUDIT.md) describes findings against version 0.7.0. See the [regression tests](tests/audit_regressions.rs) and [nightly workflow](.github/workflows/nightly.yml) for additional coverage.
 
 ## License
 

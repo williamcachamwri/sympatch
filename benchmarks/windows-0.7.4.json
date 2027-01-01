@@ -1,0 +1,218 @@
+{
+    "captured_at_utc":  "2027-01-01T05:42:12.4139155Z",
+    "version":  "sympatch 0.7.4",
+    "commit":  "d85ab25dcf336a85ee75d2e8f1bc255d2d6d3b9d",
+    "binary_sha256":  "F894DAAFFCC0B09B00B35CED053DB49F738899118C64CD8A2DED759ECB42486E",
+    "powershell":  "5.1.19041.6456",
+    "rustc":  "rustc 1.100.1 (20ddd0171 2026-11-25)",
+    "os":  "Microsoft Windows NT 10.0.19045.0",
+    "cpu":  "Intel64 Family 6 Model 183 Stepping 1, GenuineIntel",
+    "logical_cores":  16,
+    "binary_bytes":  24461312,
+    "binary_mb":  23.328,
+    "mcp_memory":  {
+                       "idle_rss_bytes":  4210688,
+                       "idle_rss_mb":  4.016,
+                       "post_bench_rss_bytes":  11558912,
+                       "post_bench_rss_mb":  11.023,
+                       "peak_rss_bytes":  21151744,
+                       "peak_rss_mb":  20.172
+                   },
+    "cli_cold_ms":  {
+                        "cold_version":  {
+                                             "n":  30,
+                                             "min_ms":  4.372,
+                                             "p50_ms":  4.665,
+                                             "p90_ms":  4.896,
+                                             "p95_ms":  6.111,
+                                             "p99_ms":  16.8,
+                                             "max_ms":  16.8,
+                                             "mean_ms":  5.137,
+                                             "stddev_ms":  2.187
+                                         },
+                        "hook_edit_hash_rs":  {
+                                                  "n":  30,
+                                                  "min_ms":  5.518,
+                                                  "p50_ms":  5.91,
+                                                  "p90_ms":  6.542,
+                                                  "p95_ms":  15.943,
+                                                  "p99_ms":  18.692,
+                                                  "max_ms":  18.692,
+                                                  "mean_ms":  6.732,
+                                                  "stddev_ms":  2.865
+                                              },
+                        "outline_patch_rs":  {
+                                                 "n":  30,
+                                                 "min_ms":  15.216,
+                                                 "p50_ms":  15.825,
+                                                 "p90_ms":  20.058,
+                                                 "p95_ms":  22.603,
+                                                 "p99_ms":  25.819,
+                                                 "max_ms":  25.819,
+                                                 "mean_ms":  16.88,
+                                                 "stddev_ms":  2.486
+                                             },
+                        "read_symbol_patch_rs":  {
+                                                     "n":  30,
+                                                     "min_ms":  12.756,
+                                                     "p50_ms":  13.77,
+                                                     "p90_ms":  23.58,
+                                                     "p95_ms":  28.514,
+                                                     "p99_ms":  29.029,
+                                                     "max_ms":  29.029,
+                                                     "mean_ms":  16.41,
+                                                     "stddev_ms":  4.746
+                                                 },
+                        "patch_replace_body_dry":  {
+                                                       "n":  30,
+                                                       "min_ms":  6.176,
+                                                       "p50_ms":  6.647,
+                                                       "p90_ms":  7.75,
+                                                       "p95_ms":  15.267,
+                                                       "p99_ms":  16.904,
+                                                       "max_ms":  16.904,
+                                                       "mean_ms":  7.383,
+                                                       "stddev_ms":  2.376
+                                                   },
+                        "patch_ensure_import_dry":  {
+                                                        "n":  30,
+                                                        "min_ms":  6.531,
+                                                        "p50_ms":  7.017,
+                                                        "p90_ms":  8.828,
+                                                        "p95_ms":  18.087,
+                                                        "p99_ms":  20.478,
+                                                        "max_ms":  20.478,
+                                                        "mean_ms":  8.223,
+                                                        "stddev_ms":  3.35
+                                                    },
+                        "refs_src":  {
+                                         "n":  30,
+                                         "min_ms":  28.155,
+                                         "p50_ms":  31.804,
+                                         "p90_ms":  40.4,
+                                         "p95_ms":  40.862,
+                                         "p99_ms":  42.696,
+                                         "max_ms":  42.696,
+                                         "mean_ms":  33.469,
+                                         "stddev_ms":  4.238
+                                     },
+                        "rename_project_dry":  {
+                                                   "n":  30,
+                                                   "min_ms":  76.798,
+                                                   "p50_ms":  79.16,
+                                                   "p90_ms":  86.111,
+                                                   "p95_ms":  88.925,
+                                                   "p99_ms":  100.485,
+                                                   "max_ms":  100.485,
+                                                   "mean_ms":  81.155,
+                                                   "stddev_ms":  4.781
+                                               },
+                        "guarded_edit_with_write":  {
+                                                        "n":  30,
+                                                        "min_ms":  13.827,
+                                                        "p50_ms":  19.477,
+                                                        "p90_ms":  29.475,
+                                                        "p95_ms":  36.525,
+                                                        "p99_ms":  36.571,
+                                                        "max_ms":  36.571,
+                                                        "mean_ms":  20.531,
+                                                        "stddev_ms":  6.491
+                                                    }
+                    },
+    "mcp_warm_ms":  {
+                        "ping":  {
+                                     "n":  30,
+                                     "min_ms":  0.029,
+                                     "p50_ms":  0.038,
+                                     "p90_ms":  0.102,
+                                     "p95_ms":  0.129,
+                                     "p99_ms":  0.183,
+                                     "max_ms":  0.183,
+                                     "mean_ms":  0.053,
+                                     "stddev_ms":  0.036
+                                 },
+                        "outline_patch_rs":  {
+                                                 "n":  30,
+                                                 "min_ms":  0.273,
+                                                 "p50_ms":  0.329,
+                                                 "p90_ms":  0.387,
+                                                 "p95_ms":  0.483,
+                                                 "p99_ms":  0.631,
+                                                 "max_ms":  0.631,
+                                                 "mean_ms":  0.349,
+                                                 "stddev_ms":  0.067
+                                             },
+                        "read_symbol_patch_rs":  {
+                                                     "n":  30,
+                                                     "min_ms":  0.112,
+                                                     "p50_ms":  0.17,
+                                                     "p90_ms":  0.202,
+                                                     "p95_ms":  0.212,
+                                                     "p99_ms":  0.229,
+                                                     "max_ms":  0.229,
+                                                     "mean_ms":  0.164,
+                                                     "stddev_ms":  0.035
+                                                 },
+                        "patch_dry_hash_rs":  {
+                                                  "n":  30,
+                                                  "min_ms":  0.493,
+                                                  "p50_ms":  0.602,
+                                                  "p90_ms":  0.674,
+                                                  "p95_ms":  0.738,
+                                                  "p99_ms":  0.747,
+                                                  "max_ms":  0.747,
+                                                  "mean_ms":  0.607,
+                                                  "stddev_ms":  0.063
+                                              },
+                        "refs_src":  {
+                                         "n":  30,
+                                         "min_ms":  21.519,
+                                         "p50_ms":  22.43,
+                                         "p90_ms":  25.212,
+                                         "p95_ms":  27.608,
+                                         "p99_ms":  28.155,
+                                         "max_ms":  28.155,
+                                         "mean_ms":  23.198,
+                                         "stddev_ms":  1.804
+                                     }
+                    },
+    "context_bytes":  [
+                          {
+                              "file":  "src\\patch.rs",
+                              "symbol":  "do_ensure_import",
+                              "full_file_bytes":  59400,
+                              "outline_bytes":  6424,
+                              "read_symbol_bytes":  262,
+                              "combined_bytes":  6686,
+                              "byte_reduction_pct":  88.74
+                          },
+                          {
+                              "file":  "src\\hook.rs",
+                              "symbol":  "evaluate_edit_file",
+                              "full_file_bytes":  54990,
+                              "outline_bytes":  10260,
+                              "read_symbol_bytes":  6970,
+                              "combined_bytes":  17230,
+                              "byte_reduction_pct":  68.67
+                          },
+                          {
+                              "file":  "src\\lang\\code.rs",
+                              "symbol":  "collect_python",
+                              "full_file_bytes":  31540,
+                              "outline_bytes":  2319,
+                              "read_symbol_bytes":  2483,
+                              "combined_bytes":  4802,
+                              "byte_reduction_pct":  84.77
+                          },
+                          {
+                              "file":  "src\\merge.rs",
+                              "symbol":  "patch_file",
+                              "full_file_bytes":  40131,
+                              "outline_bytes":  5398,
+                              "read_symbol_bytes":  1045,
+                              "combined_bytes":  6443,
+                              "byte_reduction_pct":  83.95
+                          }
+                      ],
+    "context_tokens_note":  "Raw CLI stdout in UTF-8 bytes. Token counts were not measured."
+}
